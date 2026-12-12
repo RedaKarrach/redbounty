@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>redbounty</title>
+<meta name="description" content="Recon for authorized bug bounty with a scope gate that cannot be switched off: every host is checked against the program's scope before any tool is pointed at it.">
+<meta property="og:title" content="redbounty">
+<meta property="og:description" content="Scope-gated recon for authorized bug bounty. Seven questions, seven commands, real output.">
+<meta property="og:url" content="https://redakarrach.github.io/redbounty/">
+<meta property="og:image" content="https://redakarrach.github.io/redbounty/assets/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root { --bg: #0a0507; --acc: #ff5a48; --acc-line: #5c1522; --gold: #ffc233; --text: #efe6e1; --green: #4fd1a1; --dim: #b09a9c; --sel: #21090e; --panel: #12070a; }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace; font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+  body::before { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 50; background: repeating-linear-gradient(0deg, rgba(0,0,0,.18) 0px, rgba(0,0,0,.18) 1px, transparent 1px, transparent 3px); opacity: .45; }
+  body::after { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 49; background: radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,.55) 100%); }
+  a { color: var(--gold); }
+  pre { font-family: inherit; margin: 0; }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 0 16px; min-width: 0; }
+
+  .status { position: fixed; top: 0; left: 0; right: 0; z-index: 60; background: var(--acc); color: #1a0508; font-weight: 600; font-size: 12.5px; padding: 4px 0; }
+  .status .wrap { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+  .status .keys { margin-left: auto; font-weight: 400; }
+  .status .keys b { font-weight: 600; }
+  @media (max-width: 640px) { .status .keys { display: none; } }
+
+  .banner { padding: 58px 0 10px; }
+  .mast { display: flex; align-items: center; gap: clamp(12px, 2.6vw, 24px); }
+  .mast img { width: clamp(64px, 13vw, 112px); height: auto; flex: 0 0 auto; filter: drop-shadow(0 0 12px rgba(255,90,72,.3)); }
+  .mast h1 { margin: 0; font-size: clamp(30px, 8vw, 64px); line-height: 1; letter-spacing: .04em; font-weight: 600; font-style: italic; text-shadow: 0 0 10px rgba(255,90,72,.35); }
+  .mast h1 span { color: var(--acc); }
+  .tag { margin: 16px 0 0; }
+  .tag b { color: var(--acc); font-weight: 600; }
+  .intro { margin: 22px 0 10px; max-width: 86ch; }
+  .intro .k { color: var(--gold); font-weight: 600; }
+
+  .step { margin-top: 30px; padding-top: 18px; border-top: 1px dashed #3a1219; }
+  .q { color: var(--acc); font-weight: 600; font-size: 16px; margin: 0 0 10px; }
+  .q small { color: var(--gold); font-weight: 600; font-size: 12px; display: block; margin-bottom: 4px; letter-spacing: .08em; }
+  .prompt { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; cursor: pointer; padding: 6px 8px; margin-left: -8px; border-radius: 3px; }
+  .prompt:hover, .prompt:focus { background: var(--sel); outline: none; }
+  .ps1 { color: var(--green); flex: 0 0 auto; }
+  .cmd { color: var(--text); min-width: 0; word-break: break-all; }
+  .cmd.ghost { color: var(--acc); }
+  .hint { color: var(--gold); font-size: 12px; }
+  .cur::after { content: "\2588"; color: var(--acc); animation: blink 1s steps(1) infinite; margin-left: 1px; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .out { margin: 6px 0 0; white-space: pre; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; scrollbar-color: var(--acc-line) transparent; }
+  .out::-webkit-scrollbar { height: 8px; }
+  .out::-webkit-scrollbar-thumb { background: var(--acc-line); border-radius: 4px; }
+  .say { margin: 12px 0 0; padding: 2px 0 2px 12px; border-left: 2px solid var(--acc); max-width: 80ch; }
+  .say code, .fin code { color: var(--gold); font-family: inherit; }
+  .say b { color: var(--acc); font-weight: 600; }
+
+  .next { display: block; margin: 22px 0 0; padding: 12px 10px; text-align: center; color: var(--acc); border: 1px solid var(--acc-line); border-radius: 4px; cursor: pointer; text-decoration: none; font-weight: 600; letter-spacing: .04em; }
+  .next:hover { background: var(--sel); border-color: var(--acc); }
+  .next .arrow { display: block; font-size: 26px; line-height: 1; margin-bottom: 4px; animation: bob 1.4s ease-in-out infinite; }
+  @keyframes bob { 50% { transform: translateY(5px); } }
+  .hidden { display: none; }
+
+  .fin { padding: 40px 0 70px; }
+  .fin h3 { color: var(--gold); font-size: 14px; margin: 22px 0 6px; }
+  .fin ul { margin: 0; padding-left: 18px; }
+  .fin li { margin: 3px 0; max-width: 84ch; }
+  .fin .out { white-space: pre-wrap; word-break: break-word; }
+  .fin .note { color: var(--dim); }
+  .links { margin-top: 22px; }
+  @media (prefers-reduced-motion: reduce) { .cur::after, .next .arrow { animation: none; } html { scroll-behavior: auto; } body::before { display: none; } }
+</style>
+</head>
+<body>
+<div class="status"><div class="wrap"><span>REDBOUNTY</span><span id="prog">[-------] Q0/7</span><span class="keys"><b>enter</b> run &nbsp; <b>&#8595;</b> next &nbsp; <b>r</b> restart</span></div></div>
+<div class="wrap">
+  <div class="banner" id="top">
+    <div class="mast"><img src="assets/logo.svg" alt="Red Bounty logo: a roaring tiger crushing a target in its jaws"><h1><span>RED</span> BOUNTY</h1></div>
+    <p class="tag"><b>recon for authorized bug bounty, behind a scope gate that cannot be switched off</b> &middot; MIT &middot; <a href="https://github.com/RedaKarrach/redbounty">github.com/RedaKarrach/redbounty</a></p>
+    <p class="intro"><span class="k">What this is for.</span> Most of bug bounty is repetition: enumerate, probe, crawl, scan, and then do it again next week to see what changed. That part can be automated. The part that must not go wrong is where the traffic goes. One typo, one list pasted from the wrong program, and you are scanning a host nobody invited you to test.<br><br>redbounty runs the repetitive part and puts one check in front of all of it. Every host is compared with the program's scope before any tool is pointed at it. Out of scope, unknown or ambiguous means refused, logged, exit code 3. There is no flag to skip it. And it stops at finding: nothing is exploited, and no finding is reported until you have confirmed it yourself.<br><br>Seven questions, one command each. Every output on this page is what redbounty <span id="ver">__VERSION__</span> printed on a real run against its sample scope and its recorded demo scans. All hosts are reserved example names.<br><br><span class="k">Press enter, or tap the command line, to run the first one.</span></p>
+  </div>
+  <div id="steps"></div>
+  <div class="fin hidden" id="fin">
+    <div class="step">
+      <p class="q"><small>THE END</small>Run it yourself.</p>
+      <pre class="out"><span class="ps1">$</span> pip install "git+https://github.com/RedaKarrach/redbounty@v__VERSION__"
+<span class="note">  not on PyPI yet: install it from GitHub, pinned to a release</span>
+<span class="ps1">$</span> redbounty demo
+<span class="note">  the walkthrough above, on your machine, with no target</span>
+<span class="ps1">$</span> redbounty doctor
+<span class="note">  which of subfinder, httpx, katana, gau and nuclei it can find</span>
+<span class="ps1">$</span> redbounty program add --name acme --scope-file scope.txt
+<span class="note">  read the rules it prints back</span>
+<span class="ps1">$</span> redbounty recon run acme --target one.host.in.scope
+<span class="note">  start small, read the raw output folder, then run the whole scope</span></pre>
+      <h3>What it cannot do</h3>
+      <ul>
+        <li>It enforces the scope file you wrote. It cannot read the program's policy for you.</li>
+        <li>The gate compares names and addresses; it does not resolve DNS. An in-scope name that points at someone else's server is still cleared.</li>
+        <li>Rules are host-level. Scope by path, port or protocol is yours to keep to.</li>
+        <li>Scanner hits are leads. Templates produce false positives.</li>
+      </ul>
+      <h3>Ground rules</h3>
+      <ul>
+        <li>Only programs that invited testing, only the assets they list, at the rate they allow.</li>
+        <li>No exploitation: redbounty does not attack, brute-force, fuzz or exfiltrate.</li>
+        <li>Everything stays on your machine. redbounty opens no connection itself; the five tools do, toward cleared hosts.</li>
+      </ul>
+      <h3>Stack</h3>
+      <ul>
+        <li>Python 3.11+, Typer, SQLite. One dependency.</li>
+        <li>subfinder, httpx, katana, gau and nuclei, started as subprocesses. Not bundled.</li>
+      </ul>
+      <p class="links"><a href="https://github.com/RedaKarrach/redbounty">Source</a> &middot; <a href="https://github.com/RedaKarrach/redbounty/blob/main/docs/THREAT-MODEL.md">Threat model</a> &middot; <a href="https://github.com/RedaKarrach/redbounty/blob/main/docs/ARCHITECTURE.md">Architecture</a> &middot; <a href="https://github.com/RedaKarrach/redbounty/blob/main/CHANGELOG.md">Changelog</a></p>
+    </div>
+  </div>
+</div>
+<script>
+const STEPS = __STEPS__;
+const box = document.getElementById("steps"), fin = document.getElementById("fin"), prog = document.getElementById("prog");
+let shown = 0, ran = 0;
+
+function bar() {
+  prog.textContent = "[" + "#".repeat(ran) + "-".repeat(STEPS.length - ran) + "] Q" + ran + "/" + STEPS.length;
+}
+
+function addStep(i) {
+  const s = STEPS[i], el = document.createElement("div");
+  el.className = "step"; el.id = "q" + (i + 1);
+  el.innerHTML =
+    '<p class="q"><small>QUESTION ' + (i + 1) + " OF " + STEPS.length + "</small></p>" +
+    '<div class="prompt" tabindex="0" role="button"><span class="ps1">$</span><span class="cmd ghost cur"></span><span class="hint">press enter to run</span></div>' +
+    '<pre class="out hidden"></pre><p class="say hidden"></p><a class="next hidden" href="#"><span class="arrow">&#8595;</span><span class="lbl"></span></a>';
+  el.querySelector(".q").appendChild(document.createTextNode(s.q));
+  el.querySelector(".cmd").textContent = s.cmd;
+  const prompt = el.querySelector(".prompt");
+  prompt.addEventListener("click", () => runStep(i));
+  prompt.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.stopPropagation(); runStep(i); } });
+  el.querySelector(".next").addEventListener("click", (e) => { e.preventDefault(); advance(); });
+  box.appendChild(el); shown = i + 1;
+  return el;
+}
+
+function runStep(i) {
+  if (i < ran) return;
+  const el = document.getElementById("q" + (i + 1)), s = STEPS[i];
+  el.querySelector(".cmd").classList.remove("ghost", "cur");
+  el.querySelector(".hint").remove();
+  const out = el.querySelector(".out"); out.innerHTML = s.out; out.classList.remove("hidden");
+  const say = el.querySelector(".say"); say.innerHTML = s.say; say.classList.remove("hidden");
+  const next = el.querySelector(".next");
+  next.querySelector(".lbl").textContent = i + 1 < STEPS.length ? "next question" : "run it yourself";
+  next.classList.remove("hidden");
+  ran = i + 1; bar();
+}
+
+function advance() {
+  if (ran < shown) { runStep(shown - 1); return; }
+  document.querySelectorAll(".next").forEach((n) => n.classList.add("hidden"));
+  if (shown < STEPS.length) { addStep(shown).scrollIntoView({ block: "start" }); }
+  else { fin.classList.remove("hidden"); fin.scrollIntoView({ block: "start" }); }
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === "ArrowDown") { e.preventDefault(); advance(); }
+  else if (e.key === "r" || e.key === "R") { box.innerHTML = ""; fin.classList.add("hidden"); shown = ran = 0; bar(); addStep(0); window.scrollTo(0, 0); }
+});
+
+bar(); addStep(0);
+</script>
+</body>
+</html>

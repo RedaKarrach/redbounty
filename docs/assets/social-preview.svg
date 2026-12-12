@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Red Bounty: scope-gated recon for authorized bug bounty">
+  <defs>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1c070c"/>
+      <stop offset="1" stop-color="#0b0406"/>
+    </linearGradient>
+    <pattern id="panel-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40,0 H0 V40" fill="none" stroke="#ffffff" stroke-opacity=".03" stroke-width="1.5"/>
+    </pattern>
+    <radialGradient id="panel-glow" cx="18%" cy="50%" r="60%">
+      <stop offset="0" stop-color="#ff3b3b" stop-opacity=".20"/>
+      <stop offset="1" stop-color="#ff3b3b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff6a55"/>
+      <stop offset="1" stop-color="#e01e3c"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="640" rx="28" fill="url(#panel)"/>
+  <rect width="1280" height="640" rx="28" fill="url(#panel-grid)"/>
+  <rect width="1280" height="640" rx="28" fill="url(#panel-glow)"/>
+  <rect x="1" y="1" width="1278" height="638" rx="27" fill="none" stroke="#5c1522" stroke-width="2"/>
+  <svg x="96" y="138" width="250" height="250" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="rb-bg" cx="50%" cy="46%" r="74%">
+      <stop offset="0" stop-color="#3a0911"/>
+      <stop offset=".6" stop-color="#150406"/>
+      <stop offset="1" stop-color="#050203"/>
+    </radialGradient>
+    <linearGradient id="rb-fur" gradientUnits="userSpaceOnUse" x1="256" y1="60" x2="256" y2="470">
+      <stop offset="0" stop-color="#ff6a2b"/>
+      <stop offset=".55" stop-color="#ef2f24"/>
+      <stop offset="1" stop-color="#a30d22"/>
+    </linearGradient>
+    <linearGradient id="rb-cream" gradientUnits="userSpaceOnUse" x1="256" y1="250" x2="256" y2="470">
+      <stop offset="0" stop-color="#fff6ec"/>
+      <stop offset="1" stop-color="#f1c9ae"/>
+    </linearGradient>
+    <linearGradient id="rb-fang" gradientUnits="userSpaceOnUse" x1="256" y1="300" x2="256" y2="440">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6d3bf"/>
+    </linearGradient>
+    <radialGradient id="rb-maw" gradientUnits="userSpaceOnUse" cx="256" cy="372" r="110">
+      <stop offset="0" stop-color="#6a0a16"/>
+      <stop offset="1" stop-color="#16020a"/>
+    </radialGradient>
+    <radialGradient id="rb-eye" cx="45%" cy="45%" r="70%">
+      <stop offset="0" stop-color="#fff7b0"/>
+      <stop offset="1" stop-color="#ffb300"/>
+    </radialGradient>
+    <linearGradient id="rb-gold" gradientUnits="userSpaceOnUse" x1="216" y1="330" x2="296" y2="410">
+      <stop offset="0" stop-color="#ffe58a"/>
+      <stop offset="1" stop-color="#ff9d00"/>
+    </linearGradient>
+    <filter id="rb-glow" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="rb-eyeglow" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="rb-tile"><rect x="6" y="6" width="500" height="500" rx="112"/></clipPath>
+
+    <!-- right half of the head; the left half is this, mirrored -->
+    <g id="rb-half">
+      <!-- skull, ear, cheek ruff, lower jaw -->
+      <path d="M256,92 L300,98 L324,86 L380,52 L400,128 L426,166 L414,196 L450,222 L430,250 L458,288 L426,306 L436,344 L398,348 L382,396 L342,440 L298,462 L256,468 Z" fill="url(#rb-fur)"/>
+      <!-- shading on the outer cheek -->
+      <path d="M400,128 L426,166 L414,196 L450,222 L430,250 L458,288 L426,306 L436,344 L398,348 L382,396 L372,340 L392,286 L378,236 L392,190 Z" fill="#000000" opacity=".2"/>
+      <!-- white cheek fur -->
+      <path d="M346,268 L396,262 L426,306 L436,344 L398,348 L382,396 L370,396 L384,340 L370,300 Z" fill="url(#rb-cream)"/>
+      <!-- ear -->
+      <path d="M334,104 L372,78 L384,128 L352,134 Z" fill="#2a060c"/>
+      <!-- stripes -->
+      <g fill="#14030a">
+        <path d="M256,100 L266,104 L262,152 L256,164 Z"/>
+        <path d="M282,104 L300,108 L286,160 L274,150 Z"/>
+        <path d="M318,112 L338,126 L308,172 L300,160 Z"/>
+        <path d="M424,168 L380,186 L398,200 Z"/>
+        <path d="M450,222 L398,226 L414,242 Z"/>
+        <path d="M458,288 L404,270 L418,292 Z"/>
+        <path d="M436,344 L394,314 L404,340 Z"/>
+        <path d="M382,396 L374,356 L392,372 Z"/>
+      </g>
+      <!-- bridge of the nose -->
+      <path d="M256,168 L270,178 L284,246 L256,256 Z" fill="#ff9a5c" opacity=".85"/>
+      <!-- brow, pulled down hard -->
+      <path d="M266,200 L338,164 L384,170 L352,192 L280,228 Z" fill="#14030a"/>
+      <!-- eye -->
+      <g filter="url(#rb-eyeglow)">
+        <path d="M284,228 L350,196 L362,206 L340,230 L296,242 Z" fill="url(#rb-eye)"/>
+      </g>
+      <ellipse cx="324" cy="219" rx="4.5" ry="12" transform="rotate(-24 324 219)" fill="#14030a"/>
+      <path d="M284,228 L296,242 L340,230 L362,206 L348,236 L298,252 Z" fill="#14030a"/>
+      <!-- the open mouth -->
+      <path d="M256,300 L300,300 L348,312 L372,300 L386,340 L372,392 L334,428 L256,440 Z" fill="url(#rb-maw)"/>
+    </g>
+
+    <g id="rb-teeth-half">
+      <!-- lower lip and teeth -->
+      <path d="M256,468 L298,462 L342,440 L382,396 L372,392 L334,428 L296,440 L256,444 Z" fill="#7a0c1a"/>
+      <path d="M318,430 L346,410 L338,362 Z" fill="url(#rb-fang)"/>
+      <path d="M260,442 L274,441 L267,424 Z" fill="url(#rb-fang)"/>
+      <path d="M278,440 L294,437 L285,420 Z" fill="url(#rb-fang)"/>
+      <path d="M298,436 L312,431 L303,416 Z" fill="url(#rb-fang)"/>
+      <!-- muzzle -->
+      <path d="M256,286 L278,274 L302,258 L352,268 L376,300 L348,320 L300,310 L256,314 Z" fill="url(#rb-cream)"/>
+      <path d="M256,286 L278,274 L302,258 L352,268 L340,274 L300,270 L280,288 L256,296 Z" fill="#000000" opacity=".1"/>
+      <circle cx="318" cy="288" r="3.6" fill="#5c1420"/>
+      <circle cx="336" cy="294" r="3.6" fill="#5c1420"/>
+      <circle cx="322" cy="302" r="3.6" fill="#5c1420"/>
+      <!-- nose -->
+      <path d="M256,248 L292,244 L278,274 L256,288 Z" fill="#14030a"/>
+      <!-- upper teeth: incisors and the long fang -->
+      <path d="M258,312 L270,312 L264,328 Z" fill="url(#rb-fang)"/>
+      <path d="M272,311 L284,311 L278,330 Z" fill="url(#rb-fang)"/>
+      <path d="M288,308 L318,312 L306,372 L298,392 Z" fill="url(#rb-fang)"/>
+      <path d="M306,311 L318,312 L306,372 L298,392 Z" fill="#000000" opacity=".12"/>
+      <path d="M326,315 L344,318 L336,342 Z" fill="url(#rb-fang)"/>
+    </g>
+  </defs>
+
+  <rect x="6" y="6" width="500" height="500" rx="112" fill="url(#rb-bg)" stroke="#7a1422" stroke-width="3"/>
+
+  <g clip-path="url(#rb-tile)">
+    <ellipse cx="256" cy="280" rx="200" ry="190" fill="#ff2a1a" opacity=".22" filter="url(#rb-glow)"/>
+
+    <use href="#rb-half"/>
+    <use href="#rb-half" transform="translate(512,0) scale(-1,1)"/>
+
+    <!-- the target, caught in the jaws -->
+    <circle cx="256" cy="372" r="50" fill="#ffb300" opacity=".35" filter="url(#rb-glow)"/>
+    <circle cx="256" cy="372" r="38" fill="none" stroke="url(#rb-gold)" stroke-width="11" stroke-dasharray="96 9 82 9 42.8" transform="rotate(-40 256 372)"/>
+    <g stroke="url(#rb-gold)" stroke-width="9" stroke-linecap="round">
+      <path d="M256,324 V346"/>
+      <path d="M256,398 V418"/>
+      <path d="M208,372 H230"/>
+      <path d="M282,372 H304"/>
+    </g>
+    <circle cx="256" cy="372" r="10" fill="#fff4c2"/>
+    <g fill="none" stroke="#fff4c2" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M264,380 L278,392 L276,408"/>
+      <path d="M248,364 L236,354 L238,338"/>
+    </g>
+
+    <use href="#rb-teeth-half"/>
+    <use href="#rb-teeth-half" transform="translate(512,0) scale(-1,1)"/>
+  </g>
+</svg>
+  <g transform="translate(384,280) skewX(-9)">
+    <text font-family="Bahnschrift, 'DIN Condensed', 'Oswald', 'Arial Narrow', sans-serif" font-weight="700" font-stretch="75%" font-size="158" letter-spacing="4"><tspan fill="url(#word)">RED</tspan><tspan dx="26" fill="#fff4ef">BOUNTY</tspan></text>
+  </g>
+  <rect x="390" y="308" width="120" height="6" fill="url(#word)"/>
+  <text x="390" y="358" font-family="Bahnschrift, 'DIN Condensed', 'Oswald', 'Arial Narrow', sans-serif" font-weight="400" font-stretch="87.5%" font-size="30" letter-spacing="6" fill="#e9b3a4">SCOPE-GATED RECON FOR AUTHORIZED BUG BOUNTY</text>
+  <rect x="96" y="482" width="168" height="44" rx="22" fill="#2a0b12" stroke="#7a1d2c" stroke-width="2"/>
+  <text x="180.0" y="512" text-anchor="middle" font-family="Bahnschrift, 'DIN Condensed', 'Oswald', 'Arial Narrow', sans-serif" font-stretch="87.5%" font-size="21" letter-spacing="2.5" fill="#ffd9cf">SCOPE GATE</text>
+  <rect x="280" y="482" width="222" height="44" rx="22" fill="#2a0b12" stroke="#7a1d2c" stroke-width="2"/>
+  <text x="391.0" y="512" text-anchor="middle" font-family="Bahnschrift, 'DIN Condensed', 'Oswald', 'Arial Narrow', sans-serif" font-stretch="87.5%" font-size="21" letter-spacing="2.5" fill="#ffd9cf">RECON PIPELINE</text>
+  <rect x="518" y="482" width="275" height="44" rx="22" fill="#2a0b12" stroke="#7a1d2c" stroke-width="2"/>
+  <text x="655.5" y="512" text-anchor="middle" font-family="Bahnschrift, 'DIN Condensed', 'Oswald', 'Arial Narrow', sans-serif" font-stretch="87.5%" font-size="21" letter-spacing="2.5" fill="#ffd9cf">DIFF BETWEEN SCANS</text>
+  <rect x="809" y="482" width="235" height="44" rx="22" fill="#2a0b12" stroke="#7a1d2c" stroke-width="2"/>
+  <text x="926.5" y="512" text-anchor="middle" font-family="Bahnschrift, 'DIN Condensed', 'Oswald', 'Arial Narrow', sans-serif" font-stretch="87.5%" font-size="21" letter-spacing="2.5" fill="#ffd9cf">FINDING TRACKER</text>
+</svg>
