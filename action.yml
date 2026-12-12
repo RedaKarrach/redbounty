@@ -1,0 +1,62 @@
+name: Red Bounty scope gate
+description: >-
+  Check a target list against a bug bounty scope file. Fails the job if any host is out of scope. Sends no traffic.
+author: Reda Karrach
+branding:
+  icon: target
+  color: red
+
+inputs:
+  scope-file:
+    description: Scope file to validate (one host, *.wildcard, IP or CIDR per line; '!' marks out-of-scope).
+    required: true
+  targets-file:
+    description: File with one host or URL per line to run through the gate. Leave empty to only validate the scope file.
+    required: false
+    default: ""
+  python-version:
+    description: Python used to run redbounty.
+    required: false
+    default: "3.12"
+
+outputs:
+  exit-code:
+    description: "redbounty's exit code: 0 everything in scope, 1 the scope file is invalid, 3 a target was refused."
+    value: ${{ steps.gate.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install redbounty from this action's ref
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python -m pip install --disable-pip-version-check --quiet "$ACTION_PATH"
+
+    - name: Run the scope gate
+      id: gate
+      shell: bash
+      env:
+        SCOPE_FILE: ${{ inputs.scope-file }}
+        TARGETS_FILE: ${{ inputs.targets-file }}
+        REDBOUNTY_HOME: ${{ runner.temp }}/redbounty
+      run: |
+        set +e
+        if [ -n "$TARGETS_FILE" ]; then
+          redbounty scope lint "$SCOPE_FILE" --targets "$TARGETS_FILE"
+        else
+          redbounty scope lint "$SCOPE_FILE"
+        fi
+        code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ "$code" -eq 3 ]; then
+          echo "::error::redbounty refused at least one target: it is outside $SCOPE_FILE."
+        elif [ "$code" -ne 0 ]; then
+          echo "::error::redbounty could not use $SCOPE_FILE (exit $code)."
+        fi
+        exit "$code"
