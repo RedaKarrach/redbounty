@@ -333,6 +333,28 @@ class ScopedHost:
         return self.host
 
 
+@dataclass(frozen=True, slots=True)
+class ScopedDomain:
+    """Base domain of an in-scope wildcard, cleared for passive enumeration only.
+
+    It is a different type from :class:`ScopedHost` on purpose: the base of
+    ``*.example.com`` is not itself in scope unless listed, so it must never
+    be handed to a tool that sends traffic to it.
+    """
+
+    program: str
+    domain: str
+    rule: str
+    _token: object = field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._token is not _GATE_TOKEN:
+            raise TypeError("ScopedDomain can only be created by ScopeGate")
+
+    def __str__(self) -> str:
+        return self.domain
+
+
 class ScopeViolation(ScopeError):
     """Raised by the gate when a target must not be touched."""
 
@@ -377,6 +399,41 @@ class ScopeGate:
             else:
                 cleared.setdefault(scoped.host, scoped)
         return list(cleared.values()), refused
+
+    def listed_hosts(self) -> list[ScopedHost]:
+        """Hosts and addresses named outright in scope, minus excluded ones."""
+        literal = (RuleKind.EXACT, RuleKind.IP)
+        cleared: dict[str, ScopedHost] = {}
+        for rule in self.scope.in_scope:
+            if rule.kind in literal and self.scope.check(rule.value).allowed:
+                cleared.setdefault(rule.value, self.enforce(rule.value))
+        return list(cleared.values())
+
+    def enumeration_roots(self) -> list[ScopedDomain]:
+        """Base domains of in-scope wildcards, for passive subdomain enumeration.
+
+        A wildcard that an out-of-scope wildcard swallows whole is left out.
+        Whatever enumeration returns still has to pass :meth:`partition`.
+        """
+        roots: dict[str, ScopedDomain] = {}
+        for rule in self.scope.in_scope:
+            if rule.kind is not RuleKind.WILDCARD:
+                continue
+            swallowed = any(
+                other.kind is RuleKind.WILDCARD
+                and (rule.value == other.value or rule.value.endswith(f".{other.value}"))
+                for other in self.scope.out_of_scope
+            )
+            if swallowed:
+                log_event(
+                    _log, logging.WARNING, "scope.root_excluded",
+                    program=self.program, rule=str(rule),
+                )
+                continue
+            roots.setdefault(
+                rule.value, ScopedDomain(self.program, rule.value, str(rule), _GATE_TOKEN)
+            )
+        return list(roots.values())
 
     def _log_refusal(self, decision: ScopeDecision) -> None:
         log_event(

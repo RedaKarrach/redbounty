@@ -8,9 +8,9 @@ failed migration leaves the previous schema intact.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Final
@@ -189,6 +189,7 @@ class Store:
     ) -> None:
         self.path = Path(path)
         self._clock = clock
+        self._last_issued: datetime | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
@@ -243,8 +244,20 @@ class Store:
                     self._conn.execute("ROLLBACK")
                 raise StoreError(f"migration {version} failed: {exc}") from exc
 
-    def _now(self) -> str:
-        return to_timestamp(self._clock())
+    def now(self) -> str:
+        """Current time as a stored timestamp, strictly later than the last one issued.
+
+        Change detection orders sightings against run start times. System
+        clocks can return the same value twice in a row (Windows ticks are
+        coarse), so equal readings are nudged forward by a microsecond.
+        """
+        moment = self._clock()
+        if self._last_issued is not None and moment <= self._last_issued:
+            moment = self._last_issued + timedelta(microseconds=1)
+        self._last_issued = moment
+        return to_timestamp(moment)
+
+    _now = now
 
     # -- programs ----------------------------------------------------------
 
@@ -338,6 +351,59 @@ class Store:
                 )
         return self.get_asset(asset_id), created
 
+    def upsert_assets(
+        self,
+        program_id: int,
+        type: str,
+        values: Iterable[str],
+        source: str,
+    ) -> tuple[int, int]:
+        """Record many sightings in one transaction. Returns ``(new, seen)``."""
+        _require(type, ASSET_TYPES, "asset type")
+        stamp = self._now()
+        new = seen = 0
+        try:
+            with self._conn:
+                for value in dict.fromkeys(values):
+                    seen += 1
+                    updated = self._conn.execute(
+                        "UPDATE assets SET last_seen = MAX(last_seen, ?), status = 'active'"
+                        " WHERE program_id = ? AND type = ? AND value = ?",
+                        (stamp, program_id, type, value),
+                    )
+                    if updated.rowcount == 0:
+                        self._conn.execute(
+                            "INSERT INTO assets (program_id, type, value, source,"
+                            " first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?)",
+                            (program_id, type, value, source, stamp, stamp),
+                        )
+                        new += 1
+        except sqlite3.IntegrityError as exc:
+            raise NotFoundError(f"no program {program_id!r}") from exc
+        return new, seen
+
+    def find_asset(self, program_id: int, type: str, value: str) -> Asset | None:
+        row = self._conn.execute(
+            "SELECT * FROM assets WHERE program_id = ? AND type = ? AND value = ?",
+            (program_id, type, value),
+        ).fetchone()
+        return Asset(**dict(row)) if row is not None else None
+
+    def mark_assets_gone(self, program_id: int, types: Sequence[str], not_seen_since: str) -> int:
+        """Flag active assets of ``types`` last seen before ``not_seen_since``."""
+        if not types:
+            return 0
+        for type in types:
+            _require(type, ASSET_TYPES, "asset type")
+        marks = ", ".join("?" for _ in types)
+        with self._conn:
+            cursor = self._conn.execute(
+                f"UPDATE assets SET status = 'gone' WHERE program_id = ? AND status = 'active'"
+                f" AND last_seen < ? AND type IN ({marks})",
+                (program_id, not_seen_since, *types),
+            )
+        return cursor.rowcount
+
     def get_asset(self, asset_id: int) -> Asset:
         row = self._conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         if row is None:
@@ -349,15 +415,30 @@ class Store:
         program_id: int,
         *,
         type: str | None = None,
+        status: str | None = None,
         first_seen_since: str | None = None,
+        first_seen_before: str | None = None,
+        last_seen_since: str | None = None,
+        last_seen_before: str | None = None,
     ) -> list[Asset]:
-        clauses, params = ["program_id = ?"], [program_id]
+        """Assets for a program. ``*_since`` bounds are inclusive, ``*_before`` exclusive."""
+        clauses: list[str] = ["program_id = ?"]
+        params: list[Any] = [program_id]
         if type is not None:
             clauses.append("type = ?")
             params.append(_require(type, ASSET_TYPES, "asset type"))
-        if first_seen_since is not None:
-            clauses.append("first_seen >= ?")
-            params.append(first_seen_since)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(_require(status, ASSET_STATUSES, "asset status"))
+        for column, operator, bound in (
+            ("first_seen", ">=", first_seen_since),
+            ("first_seen", "<", first_seen_before),
+            ("last_seen", ">=", last_seen_since),
+            ("last_seen", "<", last_seen_before),
+        ):
+            if bound is not None:
+                clauses.append(f"{column} {operator} ?")
+                params.append(bound)
         rows = self._conn.execute(
             f"SELECT * FROM assets WHERE {' AND '.join(clauses)} ORDER BY type, value",
             params,
@@ -398,7 +479,8 @@ class Store:
 
     def list_scans(self, program_id: int, *, tool: str | None = None) -> list[Scan]:
         """Scans for a program, newest first."""
-        clauses, params = ["program_id = ?"], [program_id]
+        clauses: list[str] = ["program_id = ?"]
+        params: list[Any] = [program_id]
         if tool is not None:
             clauses.append("tool = ?")
             params.append(tool)
@@ -473,6 +555,14 @@ class Store:
                 raise NotFoundError(f"no finding {finding_id!r}")
         return self.get_finding(finding_id)
 
+    def find_finding(self, program_id: int, title: str) -> Finding | None:
+        """Oldest finding with exactly this title, if any (used to de-duplicate)."""
+        row = self._conn.execute(
+            "SELECT * FROM findings WHERE program_id = ? AND title = ? ORDER BY id LIMIT 1",
+            (program_id, title),
+        ).fetchone()
+        return Finding(**dict(row)) if row is not None else None
+
     def get_finding(self, finding_id: int) -> Finding:
         row = self._conn.execute(
             "SELECT * FROM findings WHERE id = ?", (finding_id,)
@@ -482,7 +572,11 @@ class Store:
         return Finding(**dict(row))
 
     def list_findings(
-        self, program_id: int | None = None, *, status: str | None = None
+        self,
+        program_id: int | None = None,
+        *,
+        status: str | None = None,
+        severity: str | None = None,
     ) -> list[Finding]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -492,6 +586,9 @@ class Store:
         if status is not None:
             clauses.append("status = ?")
             params.append(_require(status, FINDING_STATUSES, "finding status"))
+        if severity is not None:
+            clauses.append("severity = ?")
+            params.append(_require(severity, SEVERITIES, "severity"))
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self._conn.execute(
             f"SELECT * FROM findings{where} ORDER BY id", params

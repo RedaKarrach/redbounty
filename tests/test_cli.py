@@ -98,3 +98,153 @@ def test_no_command_exposes_a_scope_bypass_flag() -> None:
         names = [*param.opts, *param.secondary_opts, param.name or ""]
         for name in names:
             assert not any(word in name.lower() for word in banned), (path, name)
+
+
+# -- demo and diff ---------------------------------------------------------
+
+
+def test_demo_then_diff_shows_new_assets(home: Path) -> None:
+    seeded = runner.invoke(app, ["demo"])
+    assert seeded.exit_code == 0, seeded.output
+    assert "no network activity" in seeded.output
+
+    result = runner.invoke(app, ["diff", "demo"])
+    assert result.exit_code == 0, result.output
+    assert "NEW: 10" in result.output
+    assert "+ staging.example.com  [subfinder]" in result.output
+    assert "+ https://staging.example.com/debug?token  [katana]" in result.output
+    assert "www.example.com" not in result.output  # known since the first scan
+    assert "admin.example.com" not in result.output
+
+    only = runner.invoke(app, ["diff", "demo", "--type", "subdomain"])
+    assert "NEW: 1 (type subdomain)" in only.output
+    assert "https://" not in only.output
+
+    again = runner.invoke(app, ["demo"])
+    assert again.exit_code == 1 and "already exists" in again.output
+
+
+def test_diff_before_any_run_is_a_clean_error(program: str) -> None:
+    result = runner.invoke(app, ["diff", program])
+    assert result.exit_code == 1
+    assert "no finished recon run" in result.output
+    assert runner.invoke(app, ["diff", "nope"]).exit_code == 1
+    assert runner.invoke(app, ["diff", program, "--type", "exploit"]).exit_code == 1
+
+
+# -- findings --------------------------------------------------------------
+
+
+def test_finding_add_update_list_show(program: str) -> None:
+    added = runner.invoke(
+        app, ["finding", "add", program, "--title", "IDOR on orders", "--severity", "high",
+              "--cwe", "639", "--note", "sequential ids"],
+    )
+    assert added.exit_code == 0, added.output
+    assert "added finding #1 [idea, high]" in added.output
+
+    early = runner.invoke(app, ["finding", "update", "1", "--status", "reported"])
+    assert early.exit_code == 1 and "cannot move a finding" in early.output
+
+    for status in ("testing", "confirmed"):
+        moved = runner.invoke(app, ["finding", "update", "1", "--status", status])
+        assert moved.exit_code == 0, moved.output
+
+    listed = runner.invoke(app, ["finding", "list", program, "--status", "confirmed"])
+    assert "IDOR on orders" in listed.output and "CWE-639" in listed.output
+    assert "no findings match" in runner.invoke(app, ["finding", "list", "--status", "idea"]).output
+
+    shown = runner.invoke(app, ["finding", "show", "1"])
+    assert "status:   confirmed" in shown.output
+    assert "sequential ids" in shown.output and "status: testing -> confirmed" in shown.output
+
+
+def test_finding_commands_reject_bad_input(program: str) -> None:
+    assert runner.invoke(app, ["finding", "add", program, "--title", "x", "--severity", "wow"]).exit_code == 1
+    assert runner.invoke(app, ["finding", "add", "nope", "--title", "x"]).exit_code == 1
+    assert runner.invoke(app, ["finding", "update", "99", "--status", "testing"]).exit_code == 1
+    assert runner.invoke(app, ["finding", "update", "1"]).exit_code == 1
+    assert runner.invoke(app, ["finding", "list", "--status", "pwned"]).exit_code == 1
+    assert runner.invoke(app, ["finding", "show", "99"]).exit_code == 1
+
+
+# -- recon run -------------------------------------------------------------
+
+
+class _NeverRun:
+    """Stands in for the subprocess runner; any use is a test failure."""
+
+    def __init__(self, paths: object) -> None:
+        self.paths = paths
+
+    def run(self, tool: str, argv: object, **_: object) -> None:
+        raise AssertionError(f"{tool} must not be started")
+
+
+def _tools_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reconpilot import cli
+    from reconpilot.recon import ToolStatus
+
+    monkeypatch.setattr(
+        cli, "detect_tools", lambda names: [ToolStatus(n, f"/bin/{n}", True) for n in names]
+    )
+
+
+def test_recon_run_reports_missing_tools_cleanly(
+    program: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reconpilot import cli
+    from reconpilot.recon import ToolStatus
+
+    monkeypatch.setattr(
+        cli, "detect_tools",
+        lambda names: [ToolStatus(n, None, False, "not found on PATH") for n in names],
+    )
+    monkeypatch.setattr(cli, "SubprocessRunner", _NeverRun)
+    result = runner.invoke(app, ["recon", "run", program])
+    assert result.exit_code == 1
+    assert "error: nuclei not found on PATH" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_recon_run_refuses_out_of_scope_target_before_starting_anything(
+    program: str, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reconpilot import cli
+
+    _tools_present(monkeypatch)
+    monkeypatch.setattr(cli, "SubprocessRunner", _NeverRun)
+    result = runner.invoke(app, ["recon", "run", program, "--target", "admin.example.com"])
+    assert result.exit_code == EXIT_SCOPE_REFUSED
+    assert "REFUSED" in result.output and "admin.example.com" in result.output
+    log = (home / "reconpilot.log").read_text(encoding="utf-8")
+    assert '"event": "scope.refused"' in log
+
+
+def test_recon_run_end_to_end_with_canned_tools(
+    program: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reconpilot import cli
+    from reconpilot.recon import CannedRunner
+
+    _tools_present(monkeypatch)
+    canned = CannedRunner({
+        "subfinder": "api.example.com\nadmin.example.com\n",
+        "httpx": '{"url": "https://api.example.com"}\n',
+        "katana": "https://api.example.com/v1/users?id=1\n",
+    })
+    monkeypatch.setattr(cli, "SubprocessRunner", lambda paths: canned)
+    result = runner.invoke(app, ["recon", "run", program])
+    assert result.exit_code == 0, result.output
+    assert "1 refused (out of scope)" in result.output
+    assert "next: rp diff acme" in result.output
+    assert "+ https://api.example.com/v1/users?id" in runner.invoke(app, ["diff", program]).output
+
+
+@pytest.mark.parametrize(
+    "args", [["--severity", "unknown"], ["--tools", "nmap"], ["--depth", "9"]]
+)
+def test_recon_run_validates_options(program: str, args: list[str]) -> None:
+    result = runner.invoke(app, ["recon", "run", program, *args])
+    assert result.exit_code in (1, 2)
+    assert "Traceback" not in result.output

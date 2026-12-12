@@ -20,11 +20,15 @@ do not have permission to test is illegal in most jurisdictions.
 
 | Part | State |
 | --- | --- |
-| Storage (`store.py`): SQLite, WAL, migrations | done |
-| Scope parsing and scope gate (`scope.py`) | done |
-| `rp program add/list`, `rp scope show/check` | done |
-| Recon pipeline, diff, finding tracker (rest of v1) | not started |
+| Storage, scope gate | done |
+| Recon pipeline, diff, finding tracker (v1) | done; see the note below |
 | Triage (v2), report drafter (v3), dashboard (v4) | not started |
+
+The pipeline is tested end to end with canned tool output, and the command
+lines were checked against each tool's published usage. It has not yet been
+run against the real binaries. Expect to adjust a flag or an output field on
+the first real run; the command lines live in five small `*_argv` functions
+and the parsers next to them in `recon.py`.
 
 ## Install
 
@@ -37,22 +41,49 @@ pip install -e ".[dev]"
 pytest
 ```
 
-State lives in `~/.reconpilot/` (`reconpilot.db`, `reconpilot.log`). Set
-`RECONPILOT_HOME` to move it, or pass `--db` / set `RECONPILOT_DB` for the
-database alone. Nothing leaves the machine.
+The recon stages call these binaries, which you install yourself:
+[subfinder](https://github.com/projectdiscovery/subfinder),
+[httpx](https://github.com/projectdiscovery/httpx),
+[katana](https://github.com/projectdiscovery/katana),
+[nuclei](https://github.com/projectdiscovery/nuclei) and
+[gau](https://github.com/lc/gau). `rp doctor` reports which are present.
+The Python package `httpx` installs a different program under the same name;
+`rp doctor` flags it if that is the one on your PATH.
+
+State lives in `~/.reconpilot/`: `reconpilot.db`, `reconpilot.log` and
+`raw/<program>/run-N/` with each tool's target list and raw output. Set
+`RECONPILOT_HOME` to move it, or `--db` / `RECONPILOT_DB` for the database
+alone.
+
+## Try it without a target
+
+```
+rp demo          # sample program + two mocked scans; starts no tool, sends nothing
+rp diff demo     # what the second scan found that the first had not
+```
 
 ## Usage
 
 ```
-rp program add --name acme --scope-file examples/scope.sample.txt
-rp program list
-rp scope show acme
-rp scope check acme api.example.com https://admin.example.com/login evil.test
+rp program add --name acme --scope-file examples/scope.sample.txt --rate-limit 5 --concurrency 5
+rp scope check acme api.example.com https://admin.example.com/login
+
+rp doctor
+rp recon run acme                               # full pipeline
+rp recon run acme --target api.example.com      # one in-scope host only
+rp recon run acme --tools httpx,nuclei --severity medium,high,critical
+
+rp diff acme                                    # new since the previous run
+rp diff acme --type endpoint --gone
+
+rp finding add acme --title "IDOR on /v1/orders" --severity high --cwe 639
+rp finding update 3 --status testing --note "ids are sequential"
+rp finding list acme --status confirmed
+rp finding show 3
 ```
 
-`rp scope check` runs targets through the same gate the active commands use
-and sends no traffic. It exits 0 if every target is cleared and 3 if any is
-refused. Exit codes: 0 success, 1 error, 2 usage error, 3 scope refusal.
+Exit codes: 0 success, 1 error (including a failed stage), 2 usage error,
+3 scope refusal.
 
 ### Scope file
 
@@ -89,12 +120,6 @@ a test asserts that no CLI option resembling one exists. Refusals are written
 to `reconpilot.log` as JSON lines (`"event": "scope.refused"`) and the command
 exits non-zero.
 
-`ScopeGate.enforce()` returns a `ScopedHost`. That type can only be created by
-the gate, and the tool runners will accept nothing else, so a hostname cannot
-reach a subprocess as a bare string. `ScopeGate.partition()` applies the same
-check to batches, which is how discovered subdomains are filtered before any
-later stage sees them.
-
 Deliberate limits, all of which fail closed:
 
 - Matching is host-level. A path-scoped entry (`example.com/app`) is rejected
@@ -108,6 +133,78 @@ Deliberate limits, all of which fail closed:
 - The gate checks names, not DNS. An in-scope name that resolves to
   third-party infrastructure is still cleared; check program rules on that.
 
+## The recon pipeline
+
+`rp recon run` first checks that the selected tools exist, then:
+
+| Stage | Input | Stored as |
+| --- | --- | --- |
+| subfinder | base domain of each in-scope wildcard | `subdomain` |
+| httpx | every cleared host | `host` (`scheme://host[:port]`) |
+| katana | live hosts | `endpoint`, `param` |
+| gau | cleared hostnames | `url`, `param` |
+| nuclei | live hosts | findings in status `idea` |
+
+Endpoints and URLs are stored without their query string; each parameter
+name is stored once per path as `path?name`. Images, fonts, stylesheets and
+media are not stored.
+
+How scope is held through the run:
+
+- Hosts become targets only as `ScopedHost` values, which only the gate can
+  create. Subfinder output goes through the gate before httpx sees it, and
+  hosts remembered from earlier runs are re-checked, so tightening a scope
+  takes effect on the next run.
+- Every line of every target list is checked against the gate again as the
+  list is written. The lists are kept (`<tool>.targets.txt`) as a record of
+  exactly what each tool was pointed at.
+- Tool output is kept only if it concerns a host that was a cleared input of
+  that stage. Off-site links from a crawl are dropped and counted.
+- `--target` hosts outside scope abort the run with exit code 3 before any
+  tool starts.
+- subfinder receives the base domain of an in-scope wildcard even when the
+  apex itself is not in scope. That is passive enumeration through
+  third-party sources; the base domain is never handed to a tool that
+  connects to it.
+- CIDR ranges are matched but never expanded into targets. Use `--target`
+  for specific addresses.
+
+What the tools are and are not allowed to do:
+
+- The program's `rate_limit` (requests per second) and `concurrency` are
+  passed to httpx, katana and nuclei on every run.
+- httpx does not follow redirects. katana runs with `-fs fqdn`, so a crawl
+  stays on the exact hostname it was given; form filling and headless mode
+  are left off.
+- nuclei runs with `-s info,low,medium,high,critical` by default (narrow it
+  with `--severity`), `-etags dos,fuzz,fuzzing,intrusive`, `-ni` (no
+  interactsh, so no OAST templates and nothing sent to a callback server)
+  and `-dr` (no redirects). `-dast`, `-headless`, `-code` and `-itags` are
+  never passed, and the command builder refuses to emit them.
+- A nuclei hit is a lead, not a result. It is filed as an `idea` with a note
+  saying it is unverified, once; marking it `invalid` keeps it from coming
+  back on the next scan.
+
+subfinder and gau work by querying third-party services about the domain.
+The ProjectDiscovery tools run with their update check off (`-duc`). Apart
+from those lookups and the traffic to in-scope hosts, nothing leaves the
+machine.
+
+## Diff
+
+An asset is NEW in the run where it was first seen, and never again. `rp diff <program>` compares the latest run with the
+one before it; `--run N` does the same for an older run. The first run of a
+program is reported as a baseline. Assets that a completed stage no longer
+returns are marked `gone` and counted (`--gone` lists them); they become
+active again, without being reported as new, if they reappear.
+
+## Findings
+
+Status lifecycle: `idea -> testing -> confirmed -> reported`, with
+`duplicate` and `invalid` reachable from anywhere and reversible. The one
+firm rule is that `reported` requires `confirmed` first. Notes are appended
+with a timestamp, and every status change is logged in the notes.
+
 ## Data model
 
 SQLite, one file, WAL mode, foreign keys on. Schema changes are append-only
@@ -119,18 +216,22 @@ migrations keyed by `PRAGMA user_version`.
 - `findings(id, program_id, asset_id, title, severity, cwe, status, notes, created_at)`
 - `triage_runs(id, program_id, input_summary, model_output, created_at)`
 
-`rate_limit` is requests per second and `concurrency` is the connection cap;
-both are per program.
+Each tool invocation is one `scans` row; a row with `tool = 'pipeline'`
+brackets the whole run and is what diff uses, so run ids are not consecutive.
 
 ## Layout
 
 ```
 src/reconpilot/
-  store.py    SQLite access layer and migrations
-  scope.py    scope parsing, host matching, the gate
-  cli.py      Typer commands
-  logs.py     JSON-lines logging
-  config.py   local paths
-tests/        pytest suites
-examples/     sample scope file (reserved example domains only)
+  store.py     SQLite access layer and migrations
+  scope.py     scope parsing, host matching, the gate
+  recon.py     tool detection, command lines, parsers, the pipeline
+  diff.py      new and gone assets between runs
+  findings.py  finding tracker and status lifecycle
+  demo.py      sample program and canned scans
+  cli.py       Typer commands
+  logs.py      JSON-lines logging
+  config.py    local paths
+tests/         pytest suites
+examples/      sample scope file (reserved example domains only)
 ```

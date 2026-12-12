@@ -16,6 +16,7 @@ from reconpilot.scope import (
     ScopedHost,
     ScopeGate,
     ScopeParseError,
+    ScopedDomain,
     ScopeViolation,
     Verdict,
     load_gate,
@@ -377,3 +378,34 @@ def test_load_gate_fails_closed_on_corrupt_scope(tmp_path: Path) -> None:
         store.add_program("broken", '{"version": 1, "in_scope": ["*"], "out_of_scope": []}')
         with pytest.raises(ScopeParseError):
             load_gate(store, "broken")
+
+
+# -- seeds for the recon pipeline ------------------------------------------
+
+
+def test_enumeration_roots_come_only_from_in_scope_wildcards(gate: ScopeGate) -> None:
+    roots = gate.enumeration_roots()
+    assert [(r.domain, r.rule, r.program) for r in roots] == [
+        ("example.com", "*.example.com", "acme"),
+    ]
+    assert all(isinstance(r, ScopedDomain) for r in roots)
+    with pytest.raises(TypeError):
+        ScopedDomain("acme", "evil.test", "*.evil.test", object())
+
+
+def test_a_wildcard_swallowed_by_an_exclusion_is_not_enumerated() -> None:
+    scope = parse_scope_text(
+        "*.example.com\n*.dev.corp.example.com\n*.example.org\n"
+        "!*.corp.example.com\n!*.example.org\n"
+    )
+    assert [r.domain for r in ScopeGate("acme", scope).enumeration_roots()] == ["example.com"]
+
+
+def test_listed_hosts_are_the_literal_in_scope_entries_minus_exclusions() -> None:
+    scope = parse_scope_text(
+        "*.example.com\nexample.com\nadmin.example.com\n198.51.100.7\n203.0.113.0/24\n"
+        "!admin.example.com\n"
+    )
+    hosts = ScopeGate("acme", scope).listed_hosts()
+    assert [h.host for h in hosts] == ["example.com", "198.51.100.7"]
+    assert all(isinstance(h, ScopedHost) for h in hosts)

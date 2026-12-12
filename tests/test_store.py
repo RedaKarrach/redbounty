@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from conftest import SCOPE_JSON, T0, FakeClock
 
 from reconpilot import store as store_module
 from reconpilot.store import (
@@ -16,32 +16,6 @@ from reconpilot.store import (
     StoreError,
     to_timestamp,
 )
-
-T0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
-SCOPE_JSON = '{"version": 1, "in_scope": ["*.example.com"], "out_of_scope": []}'
-
-
-class FakeClock:
-    def __init__(self, start: datetime) -> None:
-        self.now = start
-
-    def __call__(self) -> datetime:
-        return self.now
-
-    def advance(self, **kwargs: float) -> None:
-        self.now += timedelta(**kwargs)
-
-
-@pytest.fixture()
-def clock() -> FakeClock:
-    return FakeClock(T0)
-
-
-@pytest.fixture()
-def store(tmp_path: Path, clock: Callable[[], datetime]) -> Iterator[Store]:
-    with Store(tmp_path / "rp.db", clock=clock) as opened:
-        yield opened
-
 
 def test_opens_in_wal_mode_with_foreign_keys(store: Store) -> None:
     assert store.journal_mode == "wal"
@@ -130,13 +104,13 @@ def test_upsert_asset_tracks_first_and_last_seen(store: Store, clock: FakeClock)
     program = store.add_program("acme", SCOPE_JSON)
     asset, created = store.upsert_asset(program.id, "subdomain", "api.example.com", "subfinder")
     assert created
-    assert asset.first_seen == asset.last_seen == to_timestamp(T0)
+    assert asset.first_seen == asset.last_seen >= to_timestamp(T0)
 
     clock.advance(hours=6)
     again, created = store.upsert_asset(program.id, "subdomain", "api.example.com", "httpx")
     assert not created
     assert again.id == asset.id
-    assert again.first_seen == to_timestamp(T0)
+    assert again.first_seen == asset.first_seen
     assert again.last_seen == to_timestamp(T0 + timedelta(hours=6))
     assert again.source == "subfinder"  # first discoverer is kept
 
@@ -244,6 +218,21 @@ def test_deleting_a_program_cascades(store: Store) -> None:
         store._conn.execute("DELETE FROM programs WHERE id = ?", (program.id,))
     for table in ("assets", "scans", "findings", "triage_runs"):
         assert store._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+def test_timestamps_are_strictly_increasing_on_a_stalled_clock(store: Store) -> None:
+    stamps = [store.now() for _ in range(5)]
+    assert stamps == sorted(set(stamps))
+    assert stamps[0] == to_timestamp(T0)
+
+
+def test_a_scan_starts_strictly_after_earlier_sightings(store: Store) -> None:
+    """The invariant diff relies on, even when the clock does not move."""
+    program = store.add_program("acme", SCOPE_JSON)
+    asset, _ = store.upsert_asset(program.id, "subdomain", "a.example.com", "subfinder")
+    scan = store.start_scan(program.id, "pipeline")
+    later, _ = store.upsert_asset(program.id, "subdomain", "b.example.com", "subfinder")
+    assert asset.first_seen < scan.started_at < later.first_seen
 
 
 def test_naive_timestamps_are_rejected() -> None:
