@@ -1,4 +1,4 @@
-"""Rebuild docs/index.html and docs/assets/demo.gif from real runs of redbounty.
+"""Rebuild docs/walkthrough.html and docs/assets/demo.gif from real runs of redbounty.
 
     pip install -e ".[docs]"
     python docs/build.py
@@ -204,5 +204,5 @@ def render_site(runs: dict[str, Run], out: Path) -> None:
 
 if __name__ == "__main__":
     captured = capture()
-    render_site(captured, DOCS / "index.html")
+    render_site(captured, DOCS / "walkthrough.html")
     render_gif(captured, DOCS / "assets" / "demo.gif")
