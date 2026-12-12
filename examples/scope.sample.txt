@@ -1,0 +1,16 @@
+# Sample scope for a fictional program. All names use reserved example
+# domains and documentation IP ranges (RFC 2606 / RFC 5737).
+#
+# One entry per line. '!' (or '-') marks an out-of-scope entry.
+# '*.example.com' covers every subdomain but NOT example.com itself.
+
+[in-scope]
+*.example.com
+example.com
+api.example.org
+203.0.113.0/24
+
+[out-of-scope]
+admin.example.com
+*.corp.example.com
+203.0.113.99
