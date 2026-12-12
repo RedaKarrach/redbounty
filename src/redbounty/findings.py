@@ -5,9 +5,9 @@ Lifecycle::
     idea -> testing -> confirmed -> reported
               any of these -> duplicate | invalid   (and back, to reopen)
 
-The one firm rule is that ``reported`` is only reachable from ``confirmed``
-(or back from ``duplicate``): a finding is confirmed by hand before it is
-reported. Tool hits enter as ``idea`` and stay unverified until moved.
+The one firm rule is that ``reported`` is only reachable from ``confirmed``:
+a finding is confirmed by hand before it is reported, whatever detour it
+took. Tool hits enter as ``idea`` and stay unverified until moved.
 """
 
 from __future__ import annotations
@@ -15,18 +15,22 @@ from __future__ import annotations
 import re
 from typing import Final
 
-from reconpilot.store import FINDING_STATUSES, Finding, NotFoundError, Store
+from redbounty.store import FINDING_STATUSES, Finding, NotFoundError, Store
 
 TRANSITIONS: Final[dict[str, frozenset[str]]] = {
     "idea": frozenset({"testing", "confirmed", "duplicate", "invalid"}),
     "testing": frozenset({"idea", "confirmed", "duplicate", "invalid"}),
     "confirmed": frozenset({"testing", "reported", "duplicate", "invalid"}),
     "reported": frozenset({"confirmed", "duplicate", "invalid"}),
-    "duplicate": frozenset({"testing", "confirmed", "reported"}),
+    "duplicate": frozenset({"testing", "confirmed"}),
     "invalid": frozenset({"idea", "testing"}),
 }
 
 _CWE_RE: Final = re.compile(r"^(?:cwe[-_ ]?)?(\d{1,5})$", re.IGNORECASE)
+
+
+OPEN_STATUSES: Final = ("idea", "testing")
+MAX_TOOL_NOTES: Final = 10  # note lines a scanner may add to one finding
 
 
 class FindingError(Exception):
@@ -79,12 +83,18 @@ def add_finding(
     asset_id: int | None = None,
     note: str | None = None,
     status: str = "idea",
+    dedup_key: str | None = None,
 ) -> Finding:
     _check_asset(store, program_id, asset_id)
     return store.add_finding(
-        program_id, title,
-        severity=severity, cwe=normalize_cwe(cwe), asset_id=asset_id, status=status,
+        program_id,
+        title,
+        severity=severity,
+        cwe=normalize_cwe(cwe),
+        asset_id=asset_id,
+        status=status,
         notes=_stamp(store, note) if note and note.strip() else "",
+        dedup_key=dedup_key,
     )
 
 
@@ -114,7 +124,9 @@ def update_finding(
     notes = "\n".join(lines)
     return store.update_finding(
         finding_id,
-        status=status, severity=severity, title=title,
+        status=status,
+        severity=severity,
+        title=title,
         cwe=normalize_cwe(cwe) if cwe is not None else None,
         notes=notes if notes != current.notes else None,
     )
@@ -129,14 +141,41 @@ def record_tool_hit(
     cwe: str | None,
     asset_id: int | None,
     note: str,
+    key: str | None = None,
 ) -> Finding | None:
-    """File a tool hit as an ``idea`` unless one with this title already exists.
+    """File a tool hit as an ``idea`` unless this hit is already on file.
 
-    An existing finding is left alone whatever its status, so a hit already
-    marked ``invalid`` or ``duplicate`` does not come back on the next scan.
+    ``key`` identifies the hit (scanner, template, location) and is what a
+    repeat is matched on, so renaming the finding does not bring it back.
+    Without a key the title is compared instead.
+
+    Returns the new finding, or ``None`` when the hit was already on file.
+    An existing finding keeps its status and fields, so a hit already marked
+    ``invalid`` or ``duplicate`` does not come back on the next scan. While it
+    is still open (``idea`` or ``testing``) a note it does not have yet is
+    appended, up to :data:`MAX_TOOL_NOTES` lines: one template often matches
+    several paths on a host, and each location is worth keeping.
     """
-    if store.find_finding(program_id, title) is not None:
-        return None
-    return add_finding(
-        store, program_id, title, severity=severity, cwe=cwe, asset_id=asset_id, note=note
-    )
+    if key is not None:
+        existing = store.find_finding_by_key(program_id, key)
+    else:
+        existing = store.find_finding(program_id, title)
+    if existing is None:
+        return add_finding(
+            store,
+            program_id,
+            title,
+            severity=severity,
+            cwe=cwe,
+            asset_id=asset_id,
+            note=note,
+            dedup_key=key,
+        )
+    if (
+        existing.status in OPEN_STATUSES
+        and note.strip()
+        and note.strip() not in existing.notes
+        and len(existing.notes.splitlines()) < MAX_TOOL_NOTES
+    ):
+        update_finding(store, existing.id, note=note)
+    return None

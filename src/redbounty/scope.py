@@ -19,25 +19,26 @@ import ipaddress
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import SplitResult, urlsplit
 
-from reconpilot.logs import get_logger, log_event
+from redbounty.logs import get_logger, log_event
 
 if TYPE_CHECKING:
-    from reconpilot.store import Store
+    from redbounty.store import Store
 
 _log = get_logger("scope")
 
-_LABEL_RE: Final = re.compile(r"^(?!-)[a-z0-9_-]{1,63}(?<!-)$")
+_LABEL_RE: Final = re.compile(r"\A(?!-)[a-z0-9_-]{1,63}(?<!-)\Z")
 _FORBIDDEN_RE: Final = re.compile(r"[\s\\\x00-\x1f\x7f]")
 # A final label like "1" or "0x7f" makes resolvers read the whole name as an
 # IPv4 address ("127.1", "2130706433"). No real TLD is numeric, so refuse.
-_NUMERIC_LABEL_RE: Final = re.compile(r"^(?:\d+|0x[0-9a-f]*)$")
-_SECTION_RE: Final = re.compile(r"^\[\s*(in|out)(?:[\s_-]*of)?(?:[\s_-]*scope)?\s*\]$", re.I)
+_NUMERIC_LABEL_RE: Final = re.compile(r"\A(?:\d+|0x[0-9a-f]*)\Z")
+_SECTION_RE: Final = re.compile(r"\A\[\s*(in|out)(?:[\s_-]*of)?(?:[\s_-]*scope)?\s*\]\Z", re.I)
 _MAX_HOST_LENGTH: Final = 253
 _JSON_VERSION: Final = 1
 
@@ -54,14 +55,14 @@ class InvalidTarget(ScopeError):
     """A target cannot be reduced to one unambiguous host."""
 
 
-class Verdict(str, Enum):
+class Verdict(StrEnum):
     IN_SCOPE = "in_scope"
     OUT_OF_SCOPE = "out_of_scope"
     UNMATCHED = "unmatched"
     INVALID_TARGET = "invalid_target"
 
 
-class RuleKind(str, Enum):
+class RuleKind(StrEnum):
     EXACT = "exact"
     WILDCARD = "wildcard"
     IP = "ip"
@@ -73,6 +74,10 @@ class RuleKind(str, Enum):
 
 def _try_ip(text: str) -> str | None:
     """Canonical form of ``text`` if it is a literal IP address, else ``None``."""
+    if "%" in text:
+        # An IPv6 zone id (fe80::1%eth0) names an interface on this machine.
+        # It is never a program target, and it must not ride through a CIDR rule.
+        return None
     try:
         return str(ipaddress.ip_address(text))
     except ValueError:
@@ -100,6 +105,14 @@ def _canonical_host(hostname: str) -> str:
     if ip is not None:
         return ip
     host = hostname.lower().removesuffix(".")
+    for char in host:
+        # Letters, digits and combining marks (for IDN), plus the three ASCII
+        # separators. The IDNA codec would otherwise fold a pasted en dash,
+        # bullet or zero-width character into some other, valid-looking name.
+        if not (char in ".-_" or char.isalnum() or unicodedata.category(char).startswith("M")):
+            raise InvalidTarget(
+                f"character {char!r} (U+{ord(char):04X}) is not allowed in hostname {hostname!r}"
+            )
     try:
         ascii_host = host.encode("idna").decode("ascii")
     except UnicodeError as exc:
@@ -155,11 +168,19 @@ class Rule:
         return f"*.{self.value}" if self.kind is RuleKind.WILDCARD else self.value
 
 
-def parse_rule(text: str) -> Rule:
-    """Parse one scope entry: a host, ``*.domain`` wildcard, IP or CIDR block."""
+def parse_rule(text: str, *, exclusion: bool = False) -> Rule:
+    """Parse one scope entry: a host, ``*.domain`` wildcard, IP or CIDR block.
+
+    Rules are host-level. An in-scope entry that names a port is refused,
+    because storing just its host would quietly put the host's other ports
+    in scope. For an out-of-scope entry (``exclusion``) dropping the port
+    only excludes more, so it is accepted.
+    """
     entry = text.strip()
     if not entry:
         raise ScopeParseError("empty rule")
+    if "%" in entry:
+        raise ScopeParseError(f"{entry!r} contains '%'; zone ids and escapes are not allowed")
 
     ip = _try_ip(entry)
     if ip is not None:
@@ -182,6 +203,11 @@ def parse_rule(text: str) -> Rule:
                 f"{entry!r} is path-scoped; rules are host-level only. List the host "
                 "itself if all of it is in scope, or exclude the whole host."
             )
+        if parts.port is not None and not exclusion:
+            raise ScopeParseError(
+                f"{entry!r} names a port; rules are host-level only, so the host's other "
+                "ports would be probed too. List the bare host if all of it is in scope."
+            )
         if hostname.startswith("*."):
             base = _canonical_host(hostname[2:])
             if _try_ip(base) is not None or "." not in base:
@@ -194,7 +220,35 @@ def parse_rule(text: str) -> Rule:
         host = _canonical_host(hostname)
     except InvalidTarget as exc:
         raise ScopeParseError(str(exc)) from exc
-    return Rule(RuleKind.IP if _try_ip(host) is not None else RuleKind.EXACT, host)
+    if _try_ip(host) is not None:
+        return Rule(RuleKind.IP, host)
+    if "." not in host:
+        # "exclude", "out-of-scope:" and similar would otherwise become a
+        # one-label host rule and turn the lines under them into inclusions.
+        raise ScopeParseError(
+            f"{entry!r} is not a full hostname. If this line is a heading, write "
+            "[in-scope] or [out-of-scope]."
+        )
+    return Rule(RuleKind.EXACT, host)
+
+
+def _overlaps(included: Rule, excluded: Rule) -> bool:
+    """Whether ``excluded`` can take anything away from ``included``."""
+    if excluded.kind in (RuleKind.EXACT, RuleKind.IP):
+        return included.matches(excluded.value)
+    if excluded.kind is RuleKind.WILDCARD:
+        if included.kind is RuleKind.WILDCARD:
+            return (
+                included.value == excluded.value
+                or included.matches(f"x.{excluded.value}")
+                or excluded.matches(f"x.{included.value}")
+            )
+        return excluded.matches(included.value)
+    network = ipaddress.ip_network(excluded.value)
+    if included.kind is RuleKind.CIDR:
+        other = ipaddress.ip_network(included.value)
+        return network.version == other.version and network.overlaps(other)
+    return included.kind is RuleKind.IP and excluded.matches(included.value)
 
 
 # -- scope -----------------------------------------------------------------
@@ -241,6 +295,14 @@ class Scope:
             if rule.matches(host):
                 return ScopeDecision(target, host, Verdict.IN_SCOPE, rule)
         return ScopeDecision(target, host, Verdict.UNMATCHED)
+
+    def idle_exclusions(self) -> tuple[Rule, ...]:
+        """Out-of-scope rules that touch nothing in scope: usually a typo."""
+        return tuple(
+            rule
+            for rule in self.out_of_scope
+            if not any(_overlaps(included, rule) for included in self.in_scope)
+        )
 
     def to_json(self) -> str:
         return json.dumps(
@@ -294,9 +356,12 @@ def parse_scope_text(text: str) -> Scope:
         if line[0] in "!-":
             excludes, line = True, line[1:]
         try:
-            rule = parse_rule(line)
+            rule = parse_rule(line, exclusion=excludes)
         except ScopeParseError as exc:
-            errors.append(f"line {number}: {exc}")
+            hint = ""
+            if not (line[0].isalnum() or line[0] in "*[_"):
+                hint = " (to mark an entry out of scope, start the line with '!' or '-')"
+            errors.append(f"line {number}: {exc}{hint}")
             continue
         (excluded if excludes else included)[rule] = None
     if not included and not errors:
@@ -378,8 +443,12 @@ class ScopeGate:
             self._log_refusal(decision)
             raise ScopeViolation(self.program, decision)
         log_event(
-            _log, logging.DEBUG, "scope.allowed",
-            program=self.program, host=decision.host, rule=str(decision.rule),
+            _log,
+            logging.DEBUG,
+            "scope.allowed",
+            program=self.program,
+            host=decision.host,
+            rule=str(decision.rule),
         )
         return ScopedHost(self.program, decision.host, str(decision.rule), _GATE_TOKEN)
 
@@ -426,8 +495,11 @@ class ScopeGate:
             )
             if swallowed:
                 log_event(
-                    _log, logging.WARNING, "scope.root_excluded",
-                    program=self.program, rule=str(rule),
+                    _log,
+                    logging.WARNING,
+                    "scope.root_excluded",
+                    program=self.program,
+                    rule=str(rule),
                 )
                 continue
             roots.setdefault(
@@ -437,7 +509,9 @@ class ScopeGate:
 
     def _log_refusal(self, decision: ScopeDecision) -> None:
         log_event(
-            _log, logging.WARNING, "scope.refused",
+            _log,
+            logging.WARNING,
+            "scope.refused",
             program=self.program,
             target=decision.target,
             host=decision.host,

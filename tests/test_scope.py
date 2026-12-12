@@ -8,15 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from reconpilot.scope import (
+from redbounty.scope import (
     InvalidTarget,
     Rule,
     RuleKind,
     Scope,
+    ScopedDomain,
     ScopedHost,
     ScopeGate,
     ScopeParseError,
-    ScopedDomain,
     ScopeViolation,
     Verdict,
     load_gate,
@@ -24,7 +24,7 @@ from reconpilot.scope import (
     parse_rule,
     parse_scope_text,
 )
-from reconpilot.store import Store
+from redbounty.store import Store
 
 SCOPE_TEXT = """
 # fictional program
@@ -120,7 +120,7 @@ def test_normalize_host_rejects_ambiguous_input(target: str) -> None:
         ("*.example.com", RuleKind.WILDCARD, "example.com"),
         ("https://*.Example.com", RuleKind.WILDCARD, "example.com"),
         ("203.0.113.7", RuleKind.IP, "203.0.113.7"),
-        ("http://203.0.113.7:8080", RuleKind.IP, "203.0.113.7"),
+        ("http://203.0.113.7", RuleKind.IP, "203.0.113.7"),
         ("203.0.113.0/24", RuleKind.CIDR, "203.0.113.0/24"),
         ("203.0.113.77/24", RuleKind.CIDR, "203.0.113.0/24"),
         ("2001:db8::/32", RuleKind.CIDR, "2001:db8::/32"),
@@ -165,10 +165,16 @@ def test_rule_round_trips_through_text() -> None:
 
 def test_parse_scope_text_prefixes_and_comments(scope: Scope) -> None:
     assert [str(r) for r in scope.in_scope] == [
-        "*.example.com", "example.org", "203.0.113.0/24", "198.51.100.7", "2001:db8:1::/48",
+        "*.example.com",
+        "example.org",
+        "203.0.113.0/24",
+        "198.51.100.7",
+        "2001:db8:1::/48",
     ]
     assert [str(r) for r in scope.out_of_scope] == [
-        "admin.example.com", "*.corp.example.com", "203.0.113.99",
+        "admin.example.com",
+        "*.corp.example.com",
+        "203.0.113.99",
     ]
 
 
@@ -297,7 +303,9 @@ def test_enforce_returns_a_scoped_host(gate: ScopeGate) -> None:
     cleared = gate.enforce("https://API.example.com/login")
     assert isinstance(cleared, ScopedHost)
     assert (cleared.program, cleared.host, cleared.rule) == (
-        "acme", "api.example.com", "*.example.com",
+        "acme",
+        "api.example.com",
+        "*.example.com",
     )
     assert str(cleared) == "api.example.com"
 
@@ -314,11 +322,13 @@ def test_enforce_returns_a_scoped_host(gate: ScopeGate) -> None:
 def test_enforce_refuses_and_logs(
     gate: ScopeGate, caplog: pytest.LogCaptureFixture, target: str, verdict: Verdict
 ) -> None:
-    logger = logging.getLogger("reconpilot")
+    logger = logging.getLogger("redbounty")
     logger.propagate = True  # let caplog see it even if the CLI configured logging
-    with caplog.at_level(logging.WARNING, logger="reconpilot.scope"):
-        with pytest.raises(ScopeViolation) as excinfo:
-            gate.enforce(target)
+    with (
+        caplog.at_level(logging.WARNING, logger="redbounty.scope"),
+        pytest.raises(ScopeViolation) as excinfo,
+    ):
+        gate.enforce(target)
     assert excinfo.value.decision.verdict is verdict
     assert excinfo.value.program == "acme"
     refusals = [r for r in caplog.records if r.getMessage() == "scope.refused"]
@@ -359,7 +369,10 @@ def test_partition_gates_every_discovered_host(gate: ScopeGate) -> None:
     assert [c.host for c in cleared] == ["api.example.com", "cdn.example.com", "shop.example.com"]
     assert all(isinstance(c, ScopedHost) for c in cleared)
     assert [d.verdict for d in refused] == [
-        Verdict.OUT_OF_SCOPE, Verdict.UNMATCHED, Verdict.OUT_OF_SCOPE, Verdict.INVALID_TARGET,
+        Verdict.OUT_OF_SCOPE,
+        Verdict.UNMATCHED,
+        Verdict.OUT_OF_SCOPE,
+        Verdict.INVALID_TARGET,
     ]
 
 
@@ -409,3 +422,97 @@ def test_listed_hosts_are_the_literal_in_scope_entries_minus_exclusions() -> Non
     hosts = ScopeGate("acme", scope).listed_hosts()
     assert [h.host for h in hosts] == ["example.com", "198.51.100.7"]
     assert all(isinstance(h, ScopedHost) for h in hosts)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "fe80::1%eth0",
+        "[fe80::1%25eth0]",
+        "http://[fe80::1%25eth0]/",
+        "fe80::1%25eth0",
+        "10.0.0.1%1",
+    ],
+)
+def test_ipv6_zone_ids_are_never_a_target(target: str) -> None:
+    with pytest.raises(InvalidTarget):
+        normalize_host(target)
+    scope = parse_scope_text("fe80::/10\n10.0.0.0/8\n")
+    assert scope.check(target).verdict is Verdict.INVALID_TARGET
+
+
+# -- a scope file must never be read as wider than it was written -----------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "in-scope:\n*.example.com\nout-of-scope:\nadmin.example.com\n",
+        "*.example.com\nexclude\nadmin.example.com\n",
+        "*.example.com\nOut of scope\nadmin.example.com\n",
+    ],
+)
+def test_an_unrecognised_heading_is_an_error_not_a_host_rule(text: str) -> None:
+    with pytest.raises(ScopeParseError) as excinfo:
+        parse_scope_text(text)
+    assert "line" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("prefix", ["\u2013", "\u2014", "\u2212", "\u2022", "\u00b7", "~", "+"])
+def test_a_typographic_exclusion_mark_is_an_error_not_a_new_hostname(prefix: str) -> None:
+    # Pasted from a program page: an en dash, a bullet. Python's IDNA codec
+    # would turn "\u2013admin.example.com" into some other valid-looking name.
+    with pytest.raises(ScopeParseError) as excinfo:
+        parse_scope_text(f"*.example.com\n{prefix}admin.example.com\n")
+    assert "line 2" in str(excinfo.value) and "'!' or '-'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "app\u200b.example.com",
+        "app\uff0eexample.com",
+        "app\u00ad.example.com",
+        "a\u2013b.example.com",
+    ],
+)
+def test_invisible_and_look_alike_separators_are_refused(target: str) -> None:
+    with pytest.raises(InvalidTarget):
+        normalize_host(target)
+
+
+def test_idn_hostnames_still_work() -> None:
+    assert normalize_host("M\u00fcnchen.example") == "xn--mnchen-3ya.example"
+
+
+@pytest.mark.parametrize(
+    "entry", ["api.example.com:8443", "https://api.example.com:9443", "[2001:db8::1]:8443"]
+)
+def test_a_port_scoped_inclusion_is_refused_rather_than_widened(entry: str) -> None:
+    with pytest.raises(ScopeParseError) as excinfo:
+        parse_scope_text(f"{entry}\n")
+    assert "port" in str(excinfo.value)
+
+
+def test_a_port_on_an_exclusion_excludes_the_whole_host() -> None:
+    scope = parse_scope_text("*.example.com\n!admin.example.com:8443\n")
+    assert scope.check("admin.example.com").verdict is Verdict.OUT_OF_SCOPE
+
+
+@pytest.mark.parametrize("entry", ["fe80::%eth0/64", "fe80::1%eth0", "app%2eexample.com"])
+def test_rules_with_a_percent_sign_are_refused(entry: str) -> None:
+    with pytest.raises(ScopeParseError):
+        parse_rule(entry)
+
+
+def test_exclusions_that_touch_nothing_in_scope_are_reported() -> None:
+    scope = parse_scope_text(
+        "*.example.com\napi.example.org\n203.0.113.0/24\n"
+        "!admin.example.com\n!*.corp.example.com\n!203.0.113.99\n!198.51.100.0/24\n"
+        "!admin.exmaple.com\n!*.example.net\n"
+    )
+    assert [str(rule) for rule in scope.idle_exclusions()] == [
+        "198.51.100.0/24",
+        "admin.exmaple.com",
+        "*.example.net",
+    ]

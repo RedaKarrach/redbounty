@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Final
@@ -49,6 +49,7 @@ MIGRATIONS: Final[tuple[str, ...]] = (
         last_seen   TEXT    NOT NULL,
         status      TEXT    NOT NULL DEFAULT 'active'
                     CHECK (status IN ('active','gone')),
+        gone_at     TEXT,
         UNIQUE (program_id, type, value)
     );
     CREATE INDEX idx_assets_program_first_seen ON assets (program_id, first_seen);
@@ -74,11 +75,15 @@ MIGRATIONS: Final[tuple[str, ...]] = (
                     CHECK (severity IN ('info','low','medium','high','critical')),
         cwe         TEXT,
         status      TEXT    NOT NULL DEFAULT 'idea'
-                    CHECK (status IN ('idea','testing','confirmed','reported','duplicate','invalid')),
+                    CHECK (status IN ('idea','testing','confirmed',
+                                      'reported','duplicate','invalid')),
         notes       TEXT    NOT NULL DEFAULT '',
-        created_at  TEXT    NOT NULL
+        created_at  TEXT    NOT NULL,
+        dedup_key   TEXT
     );
     CREATE INDEX idx_findings_program_status ON findings (program_id, status);
+    CREATE UNIQUE INDEX idx_findings_dedup ON findings (program_id, dedup_key)
+        WHERE dedup_key IS NOT NULL;
 
     CREATE TABLE triage_runs (
         id            INTEGER PRIMARY KEY,
@@ -126,6 +131,7 @@ class Asset:
     first_seen: str
     last_seen: str
     status: str
+    gone_at: str | None  # when a run flagged it as no longer seen
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +156,7 @@ class Finding:
     status: str
     notes: str
     created_at: str
+    dedup_key: str | None  # stable identity of a scanner hit; None for manual findings
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,14 +169,14 @@ class TriageRun:
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def to_timestamp(moment: datetime) -> str:
     """Fixed-width ISO-8601 UTC, so string comparison equals time comparison."""
     if moment.tzinfo is None:
         raise ValueError("naive datetime; timestamps must be timezone-aware")
-    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 def _require(value: str, allowed: tuple[str, ...], what: str) -> str:
@@ -198,6 +205,7 @@ class Store:
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._conn.execute("PRAGMA foreign_keys = ON")
             self._migrate()
+            self._last_issued = self._latest_stored()
         except Exception:
             self._conn.close()
             raise
@@ -231,7 +239,7 @@ class Store:
         if current > SCHEMA_VERSION:
             raise StoreError(
                 f"{self.path} has schema version {current}, but this build only "
-                f"understands up to {SCHEMA_VERSION}; upgrade reconpilot"
+                f"understands up to {SCHEMA_VERSION}; upgrade redbounty"
             )
         for version in range(current + 1, SCHEMA_VERSION + 1):
             script = MIGRATIONS[version - 1]
@@ -243,6 +251,27 @@ class Store:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise StoreError(f"migration {version} failed: {exc}") from exc
+
+    def _latest_stored(self) -> datetime | None:
+        """The newest timestamp already in the file.
+
+        Seeding the clock with it keeps new timestamps after every stored
+        one even if the system clock stepped back since the last command.
+        """
+        row = self._conn.execute(
+            "SELECT MAX(stamp) FROM ("
+            " SELECT MAX(last_seen) AS stamp FROM assets"
+            " UNION ALL SELECT MAX(gone_at) FROM assets"
+            " UNION ALL SELECT MAX(started_at) FROM scans"
+            " UNION ALL SELECT MAX(finished_at) FROM scans"
+            " UNION ALL SELECT MAX(created_at) FROM findings)"
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        try:
+            return datetime.fromisoformat(row[0])
+        except ValueError:
+            return None
 
     def now(self) -> str:
         """Current time as a stored timestamp, strictly later than the last one issued.
@@ -289,9 +318,7 @@ class Store:
     def get_program(self, ref: int | str) -> Program:
         """Look a program up by id (``int``) or by name (``str``, case-insensitive)."""
         column = "id" if isinstance(ref, int) else "name"
-        row = self._conn.execute(
-            f"SELECT * FROM programs WHERE {column} = ?", (ref,)
-        ).fetchone()
+        row = self._conn.execute(f"SELECT * FROM programs WHERE {column} = ?", (ref,)).fetchone()
         if row is None:
             raise NotFoundError(f"no program {ref!r}")
         return Program(**dict(row))
@@ -345,7 +372,8 @@ class Store:
             else:
                 asset_id, created = int(existing["id"]), False
                 self._conn.execute(
-                    "UPDATE assets SET last_seen = MAX(last_seen, ?), status = 'active'"
+                    "UPDATE assets SET last_seen = MAX(last_seen, ?), status = 'active',"
+                    " gone_at = NULL"
                     " WHERE id = ?",
                     (stamp, asset_id),
                 )
@@ -367,7 +395,8 @@ class Store:
                 for value in dict.fromkeys(values):
                     seen += 1
                     updated = self._conn.execute(
-                        "UPDATE assets SET last_seen = MAX(last_seen, ?), status = 'active'"
+                        "UPDATE assets SET last_seen = MAX(last_seen, ?), status = 'active',"
+                        " gone_at = NULL"
                         " WHERE program_id = ? AND type = ? AND value = ?",
                         (stamp, program_id, type, value),
                     )
@@ -398,9 +427,9 @@ class Store:
         marks = ", ".join("?" for _ in types)
         with self._conn:
             cursor = self._conn.execute(
-                f"UPDATE assets SET status = 'gone' WHERE program_id = ? AND status = 'active'"
-                f" AND last_seen < ? AND type IN ({marks})",
-                (program_id, not_seen_since, *types),
+                f"UPDATE assets SET status = 'gone', gone_at = ? WHERE program_id = ?"
+                f" AND status = 'active' AND last_seen < ? AND type IN ({marks})",
+                (self._now(), program_id, not_seen_since, *types),
             )
         return cursor.rowcount
 
@@ -420,6 +449,8 @@ class Store:
         first_seen_before: str | None = None,
         last_seen_since: str | None = None,
         last_seen_before: str | None = None,
+        gone_since: str | None = None,
+        gone_before: str | None = None,
     ) -> list[Asset]:
         """Assets for a program. ``*_since`` bounds are inclusive, ``*_before`` exclusive."""
         clauses: list[str] = ["program_id = ?"]
@@ -435,6 +466,8 @@ class Store:
             ("first_seen", "<", first_seen_before),
             ("last_seen", ">=", last_seen_since),
             ("last_seen", "<", last_seen_before),
+            ("gone_at", ">=", gone_since),
+            ("gone_at", "<", gone_before),
         ):
             if bound is not None:
                 clauses.append(f"{column} {operator} ?")
@@ -471,6 +504,16 @@ class Store:
             raise NotFoundError(f"no scan {scan_id!r}")
         return self.get_scan(scan_id)
 
+    def fail_unfinished_scans(self, program_id: int) -> int:
+        """Close scans a killed process left in ``running``. Returns how many."""
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE scans SET status = 'failed', finished_at = ?"
+                " WHERE program_id = ? AND status = 'running'",
+                (self._now(), program_id),
+            )
+        return cursor.rowcount
+
     def get_scan(self, scan_id: int) -> Scan:
         row = self._conn.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
         if row is None:
@@ -485,8 +528,7 @@ class Store:
             clauses.append("tool = ?")
             params.append(tool)
         rows = self._conn.execute(
-            f"SELECT * FROM scans WHERE {' AND '.join(clauses)}"
-            " ORDER BY started_at DESC, id DESC",
+            f"SELECT * FROM scans WHERE {' AND '.join(clauses)} ORDER BY started_at DESC, id DESC",
             params,
         ).fetchall()
         return [Scan(**dict(row)) for row in rows]
@@ -503,6 +545,7 @@ class Store:
         cwe: str | None = None,
         status: str = "idea",
         notes: str = "",
+        dedup_key: str | None = None,
     ) -> Finding:
         if not title.strip():
             raise ValueError("finding title must not be empty")
@@ -512,11 +555,22 @@ class Store:
             with self._conn:
                 cursor = self._conn.execute(
                     "INSERT INTO findings (program_id, asset_id, title, severity, cwe,"
-                    " status, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (program_id, asset_id, title.strip(), severity, cwe, status, notes,
-                     self._now()),
+                    " status, notes, created_at, dedup_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        program_id,
+                        asset_id,
+                        title.strip(),
+                        severity,
+                        cwe,
+                        status,
+                        notes,
+                        self._now(),
+                        dedup_key,
+                    ),
                 )
         except sqlite3.IntegrityError as exc:
+            if "dedup" in str(exc):
+                raise DuplicateError(f"a finding with key {dedup_key!r} already exists") from exc
             raise NotFoundError("unknown program or asset for finding") from exc
         return self.get_finding(_rowid(cursor))
 
@@ -563,10 +617,16 @@ class Store:
         ).fetchone()
         return Finding(**dict(row)) if row is not None else None
 
-    def get_finding(self, finding_id: int) -> Finding:
+    def find_finding_by_key(self, program_id: int, dedup_key: str) -> Finding | None:
+        """The finding filed for this scanner hit, whatever its title is now."""
         row = self._conn.execute(
-            "SELECT * FROM findings WHERE id = ?", (finding_id,)
+            "SELECT * FROM findings WHERE program_id = ? AND dedup_key = ?",
+            (program_id, dedup_key),
         ).fetchone()
+        return Finding(**dict(row)) if row is not None else None
+
+    def get_finding(self, finding_id: int) -> Finding:
+        row = self._conn.execute("SELECT * FROM findings WHERE id = ?", (finding_id,)).fetchone()
         if row is None:
             raise NotFoundError(f"no finding {finding_id!r}")
         return Finding(**dict(row))
@@ -590,9 +650,7 @@ class Store:
             clauses.append("severity = ?")
             params.append(_require(severity, SEVERITIES, "severity"))
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM findings{where} ORDER BY id", params
-        ).fetchall()
+        rows = self._conn.execute(f"SELECT * FROM findings{where} ORDER BY id", params).fetchall()
         return [Finding(**dict(row)) for row in rows]
 
     # -- triage runs -------------------------------------------------------

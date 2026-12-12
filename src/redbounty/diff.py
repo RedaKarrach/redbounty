@@ -5,15 +5,16 @@ run when its ``first_seen`` falls inside that run's window: from the run's
 start up to the start of the next run. Seeing a known asset again only moves
 ``last_seen``, so it never shows up as new twice.
 
-An asset has DISAPPEARED in the latest run when it was last seen during the
-previous run's window and its type was covered by a stage that completed.
+An asset is GONE in a run when that run flagged it (``gone_at`` falls inside
+the run's window) and nothing has seen it since. The pipeline decides what to
+flag; see ``ReconPipeline._mark_gone``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from reconpilot.store import ASSET_TYPES, Asset, Scan, Store
+from redbounty.store import ASSET_TYPES, Asset, Scan, Store
 
 RUN_TOOL = "pipeline"
 _FINISHED = ("completed", "failed")
@@ -83,13 +84,15 @@ def diff_run(store: Store, program_id: int, run_id: int | None = None) -> DiffRe
         first_seen_since=run.started_at,
         first_seen_before=following.started_at if following else None,
     )
+    # What this run flagged and nothing has seen since. An asset that came
+    # back later is active again and is not listed for the older run.
     gone: list[Asset] = []
-    if previous is not None and following is None:
+    if previous is not None:
         gone = store.list_assets(
             program_id,
             status="gone",
-            last_seen_since=previous.started_at,
-            last_seen_before=run.started_at,
+            gone_since=run.started_at,
+            gone_before=following.started_at if following else None,
         )
     return DiffResult(
         run=run,

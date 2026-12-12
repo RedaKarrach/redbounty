@@ -3,9 +3,9 @@ from __future__ import annotations
 import pytest
 from conftest import SCOPE_JSON, FakeClock
 
-from reconpilot import findings
-from reconpilot.findings import FindingError, InvalidTransition
-from reconpilot.store import FINDING_STATUSES, Program, Store
+from redbounty import findings
+from redbounty.findings import FindingError, InvalidTransition
+from redbounty.store import FINDING_STATUSES, Program, Store
 
 
 @pytest.fixture()
@@ -15,8 +15,14 @@ def program(store: Store) -> Program:
 
 @pytest.mark.parametrize(
     ("text", "expected"),
-    [("79", "CWE-79"), ("cwe-79", "CWE-79"), ("CWE_639", "CWE-639"), (" CWE 200 ", "CWE-200"),
-     ("", None), (None, None)],
+    [
+        ("79", "CWE-79"),
+        ("cwe-79", "CWE-79"),
+        ("CWE_639", "CWE-639"),
+        (" CWE 200 ", "CWE-200"),
+        ("", None),
+        (None, None),
+    ],
 )
 def test_normalize_cwe(text: str | None, expected: str | None) -> None:
     assert findings.normalize_cwe(text) == expected
@@ -37,11 +43,19 @@ def test_every_status_has_a_transition_entry() -> None:
 def test_add_finding_starts_as_idea_with_a_dated_note(store: Store, program: Program) -> None:
     asset, _ = store.upsert_asset(program.id, "endpoint", "https://api.example.com/v1", "katana")
     finding = findings.add_finding(
-        store, program.id, "  IDOR on orders  ", severity="high", cwe="639",
-        asset_id=asset.id, note="order ids are sequential",
+        store,
+        program.id,
+        "  IDOR on orders  ",
+        severity="high",
+        cwe="639",
+        asset_id=asset.id,
+        note="order ids are sequential",
     )
     assert (finding.title, finding.status, finding.severity, finding.cwe) == (
-        "IDOR on orders", "idea", "high", "CWE-639",
+        "IDOR on orders",
+        "idea",
+        "high",
+        "CWE-639",
     )
     assert finding.notes == "[2026-01-01T12:00Z] order ids are sequential"
 
@@ -105,11 +119,82 @@ def test_invalid_values_are_rejected(store: Store, program: Program) -> None:
 
 
 def test_tool_hits_are_filed_once(store: Store, program: Program) -> None:
-    kwargs = {"title": "Exposed .git on https://a.example.com", "severity": "medium",
-              "cwe": "CWE-200", "asset_id": None, "note": "nuclei"}
+    kwargs = {
+        "title": "Exposed .git on https://a.example.com",
+        "severity": "medium",
+        "cwe": "CWE-200",
+        "asset_id": None,
+        "note": "nuclei",
+    }
     first = findings.record_tool_hit(store, program.id, **kwargs)
     assert first is not None and first.status == "idea"
     assert findings.record_tool_hit(store, program.id, **kwargs) is None
     findings.update_finding(store, first.id, status="invalid")
+    assert findings.record_tool_hit(store, program.id, **kwargs) is None
+    assert len(store.list_findings(program.id)) == 1
+
+
+def test_a_repeat_hit_adds_a_new_location_only_while_the_finding_is_open(
+    store: Store, program: Program
+) -> None:
+    kwargs = {
+        "title": "Backup file on https://a.example.com",
+        "severity": "medium",
+        "cwe": None,
+        "asset_id": None,
+    }
+    first = findings.record_tool_hit(store, program.id, note="matched at /db.sql", **kwargs)
+    assert first is not None
+    findings.record_tool_hit(store, program.id, note="matched at /site.zip", **kwargs)
+    findings.record_tool_hit(store, program.id, note="matched at /site.zip", **kwargs)  # repeat
+    notes = store.get_finding(first.id).notes
+    assert notes.count("/db.sql") == 1 and notes.count("/site.zip") == 1
+
+    findings.update_finding(store, first.id, status="invalid")
+    closed = store.get_finding(first.id).notes
+    findings.record_tool_hit(store, program.id, note="matched at /third.bak", **kwargs)
+    assert store.get_finding(first.id).notes == closed
+
+
+def test_a_noisy_scanner_cannot_grow_a_finding_without_limit(
+    store: Store, program: Program
+) -> None:
+    kwargs = {
+        "title": "Noisy on https://a.example.com",
+        "severity": "info",
+        "cwe": None,
+        "asset_id": None,
+    }
+    first = findings.record_tool_hit(store, program.id, note="matched at /0", **kwargs)
+    assert first is not None
+    for index in range(1, 50):
+        findings.record_tool_hit(store, program.id, note=f"matched at /{index}", **kwargs)
+    assert len(store.get_finding(first.id).notes.splitlines()) == findings.MAX_TOOL_NOTES
+
+
+def test_reported_cannot_be_reached_through_duplicate(store: Store, program: Program) -> None:
+    finding = findings.add_finding(store, program.id, "x")
+    findings.update_finding(store, finding.id, status="duplicate")
+    with pytest.raises(InvalidTransition):
+        findings.update_finding(store, finding.id, status="reported")
+    for status, targets in findings.TRANSITIONS.items():
+        if "reported" in targets:
+            assert status == "confirmed"
+
+
+def test_a_renamed_scanner_hit_is_still_recognised_by_its_key(
+    store: Store, program: Program
+) -> None:
+    kwargs = {
+        "title": "Git Config [git-config] on https://a.example.com",
+        "severity": "medium",
+        "cwe": None,
+        "asset_id": None,
+        "note": "matched at /.git/config",
+        "key": "nuclei:git-config::https://a.example.com",
+    }
+    first = findings.record_tool_hit(store, program.id, **kwargs)
+    assert first is not None and first.dedup_key == kwargs["key"]
+    findings.update_finding(store, first.id, status="invalid", title="False positive: git")
     assert findings.record_tool_hit(store, program.id, **kwargs) is None
     assert len(store.list_findings(program.id)) == 1

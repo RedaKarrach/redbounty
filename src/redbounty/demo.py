@@ -1,7 +1,7 @@
-"""Sample program and mocked scans, so `rp diff` can be tried with no live target.
+"""Sample program and mocked scans, so `redbounty diff` can be tried with no live target.
 
 The demo drives the real pipeline (scope gate, parsers, storage, diff) with a
-:class:`~reconpilot.recon.CannedRunner` in place of the binaries. No process
+:class:`~redbounty.recon.CannedRunner` in place of the binaries. No process
 is started and no packet leaves the machine. Every name is a reserved example
 domain (RFC 2606); the "hits" are invented.
 """
@@ -12,9 +12,9 @@ import json
 from pathlib import Path
 from typing import Final
 
-from reconpilot.recon import CannedRunner, ReconPipeline, RunReport
-from reconpilot.scope import ScopeGate, parse_scope_text
-from reconpilot.store import NotFoundError, Store
+from redbounty.recon import CannedRunner, ReconPipeline, RunReport
+from redbounty.scope import ScopeGate, parse_scope_text
+from redbounty.store import NotFoundError, Store
 
 DEMO_PROGRAM: Final = "demo"
 
@@ -33,7 +33,9 @@ def _jsonl(*records: dict[str, object]) -> str:
     return "".join(json.dumps(record) + "\n" for record in records)
 
 
-def _nuclei(template: str, name: str, severity: str, at: str, cwe: str | None = None) -> dict[str, object]:
+def _nuclei(
+    template: str, name: str, severity: str, at: str, cwe: str | None = None
+) -> dict[str, object]:
     info: dict[str, object] = {"name": name, "severity": severity}
     if cwe:
         info["classification"] = {"cwe-id": [cwe]}
@@ -61,10 +63,7 @@ _SCAN_1: Final[dict[str, str]] = {
         "https://api.example.com/v1/users?id=1001\n"
         "https://admin.example.com/panel\n"  # off-host link, dropped
     ),
-    "gau": (
-        "https://www.example.com/old/profile.php?user=7\n"
-        "https://api.example.com/v1/status\n"
-    ),
+    "gau": ("https://www.example.com/old/profile.php?user=7\nhttps://api.example.com/v1/status\n"),
     "nuclei": _jsonl(
         _nuclei("tech-detect", "Technology Detection", "info", "https://www.example.com"),
     ),
@@ -74,16 +73,21 @@ _SCAN_1: Final[dict[str, str]] = {
 _SCAN_2: Final[dict[str, str]] = {
     "subfinder": _SCAN_1["subfinder"] + "staging.example.com\n",
     "httpx": _SCAN_1["httpx"] + _jsonl({"url": "https://staging.example.com", "status_code": 200}),
-    "katana": _SCAN_1["katana"] + (
+    "katana": _SCAN_1["katana"]
+    + (
         "https://staging.example.com/\n"
         "https://staging.example.com/debug?token=abc&verbose=1\n"
         "https://api.example.com/v2/export?format=csv&callback=cb\n"
     ),
     "gau": _SCAN_1["gau"] + "https://staging.example.com/backup/\n",
-    "nuclei": _SCAN_1["nuclei"] + _jsonl(
+    "nuclei": _SCAN_1["nuclei"]
+    + _jsonl(
         _nuclei(
-            "git-config", "Git Config File Exposure", "medium",
-            "https://staging.example.com/.git/config", "CWE-200",
+            "git-config",
+            "Git Config File Exposure",
+            "medium",
+            "https://staging.example.com/.git/config",
+            "CWE-200",
         ),
     ),
 }

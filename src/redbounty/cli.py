@@ -1,21 +1,24 @@
-"""Typer CLI (`rp`).
+"""Typer CLI (`redbounty`, alias `rb`).
 
 Exit codes: 0 success, 1 error, 2 usage error (Typer), 3 scope refusal.
 """
 
 from __future__ import annotations
 
+import io
+import sqlite3
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, NoReturn
 
 import typer
 
-from reconpilot import __version__, config, findings
-from reconpilot.demo import DEMO_PROGRAM, DemoExists, seed_demo
-from reconpilot.diff import DiffError, DiffResult, diff_run
-from reconpilot.logs import configure_logging
-from reconpilot.recon import (
+from redbounty import __version__, config, findings
+from redbounty.demo import DEMO_PROGRAM, DemoExists, seed_demo
+from redbounty.diff import DiffError, DiffResult, diff_run
+from redbounty.logs import configure_logging
+from redbounty.recon import (
     SAFE_SEVERITIES,
     TOOLS,
     ReconError,
@@ -24,8 +27,9 @@ from reconpilot.recon import (
     RunReport,
     SubprocessRunner,
     detect_tools,
+    risky_tool_settings,
 )
-from reconpilot.scope import (
+from redbounty.scope import (
     Scope,
     ScopeGate,
     ScopeParseError,
@@ -33,7 +37,7 @@ from reconpilot.scope import (
     load_gate,
     parse_scope_text,
 )
-from reconpilot.store import (
+from redbounty.store import (
     ASSET_TYPES,
     DEFAULT_CONCURRENCY,
     DEFAULT_RATE_LIMIT,
@@ -42,6 +46,7 @@ from reconpilot.store import (
     NotFoundError,
     Program,
     Store,
+    StoreError,
 )
 
 EXIT_ERROR = 1
@@ -68,22 +73,46 @@ class AppState:
 
 
 def _fail(message: str, code: int = EXIT_ERROR) -> NoReturn:
-    typer.echo(f"error: {message}", err=True)
+    typer.echo(f"{_red('error:')} {message}", err=True)
     raise typer.Exit(code)
+
+
+# Colour is dropped by typer.echo when the stream is not a terminal.
+def _green(text: str) -> str:
+    return typer.style(text, fg=typer.colors.GREEN)
+
+
+def _red(text: str) -> str:
+    return typer.style(text, fg=typer.colors.RED, bold=True)
+
+
+def _yellow(text: str) -> str:
+    return typer.style(text, fg=typer.colors.YELLOW)
+
+
+def _dim(text: str) -> str:
+    return typer.style(text, dim=True)
+
+
+_STATUS_STYLE = {"completed": _green, "failed": _red, "refused": _red, "skipped": _dim}
+_SEVERITY_STYLE = {"critical": _red, "high": _red, "medium": _yellow, "low": _green, "info": _dim}
 
 
 def _open_store(ctx: typer.Context) -> Store:
     state = ctx.obj
     if not isinstance(state, AppState):
         _fail("internal error: CLI state not initialised")
-    return Store(state.db_path)
+    try:
+        return Store(state.db_path)
+    except (sqlite3.Error, OSError, StoreError) as exc:
+        _fail(f"cannot open the database {state.db_path}: {exc}")
 
 
 def _program(store: Store, name: str) -> Program:
     try:
         return store.get_program(name)
     except NotFoundError as exc:
-        _fail(f"{exc}; see: rp program list")
+        _fail(f"{exc}; see: redbounty program list")
 
 
 def _when(timestamp: str) -> str:
@@ -92,7 +121,7 @@ def _when(timestamp: str) -> str:
 
 def _version(value: bool) -> None:
     if value:
-        typer.echo(f"reconpilot {__version__}")
+        typer.echo(f"redbounty {__version__}")
         raise typer.Exit()
 
 
@@ -111,7 +140,16 @@ def main(
         typer.Option("--version", callback=_version, is_eager=True, help="Show version."),
     ] = False,
 ) -> None:
-    configure_logging(config.log_path(), verbose=verbose)
+    for stream in (sys.stdout, sys.stderr):
+        # Asset values come from the internet. A console that cannot encode one
+        # (cp1252 on Windows) gets an escape instead of a traceback.
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
+    try:
+        configure_logging(config.log_path(), verbose=verbose)
+    except OSError as exc:
+        # The log is the audit trail for scope refusals; do not run without it.
+        _fail(f"cannot write the log file {config.log_path()}: {exc}")
     ctx.obj = AppState(db_path=db if db is not None else config.default_db_path())
 
 
@@ -130,6 +168,34 @@ def doctor() -> None:
 # -- program ---------------------------------------------------------------
 
 
+def _print_scope(scope: Scope) -> None:
+    """Echo the rules as parsed, so a misread file is visible at once."""
+    typer.echo("in scope:")
+    for rule in scope.in_scope:
+        typer.echo(f"  {rule}")
+    typer.echo("out of scope:")
+    for rule in scope.out_of_scope:
+        typer.echo(f"  {rule}")
+    if not scope.out_of_scope:
+        typer.echo("  (none)")
+    for rule in scope.idle_exclusions():
+        typer.echo(
+            f"{_yellow('warning:')} out-of-scope rule {rule} does not overlap any in-scope "
+            "rule; check it for a typo",
+            err=True,
+        )
+
+
+def _read_scope(scope_file: Path) -> Scope:
+    try:
+        # utf-8-sig: Notepad and PowerShell 5 put a byte-order mark in front.
+        return parse_scope_text(scope_file.read_text(encoding="utf-8-sig"))
+    except ScopeParseError as exc:
+        _fail(f"{scope_file}: invalid scope\n{exc}")
+    except (OSError, UnicodeDecodeError) as exc:
+        _fail(f"cannot read {scope_file}: {exc}")
+
+
 @program_app.command("add")
 def program_add(
     ctx: typer.Context,
@@ -137,9 +203,12 @@ def program_add(
     scope_file: Annotated[
         Path,
         typer.Option(
-            "--scope-file", exists=True, dir_okay=False, readable=True,
+            "--scope-file",
+            exists=True,
+            dir_okay=False,
+            readable=True,
             help="Scope definition: one host, *.wildcard, IP or CIDR per line; "
-                 "prefix out-of-scope entries with '!'.",
+            "prefix out-of-scope entries with '!'.",
         ),
     ],
     platform: Annotated[str, typer.Option("--platform")] = "yeswehack",
@@ -151,17 +220,15 @@ def program_add(
     ] = DEFAULT_CONCURRENCY,
 ) -> None:
     """Register a program and its scope."""
-    try:
-        scope = parse_scope_text(scope_file.read_text(encoding="utf-8"))
-    except ScopeParseError as exc:
-        _fail(f"{scope_file}: invalid scope\n{exc}")
-    except (OSError, UnicodeDecodeError) as exc:
-        _fail(f"cannot read {scope_file}: {exc}")
+    scope = _read_scope(scope_file)
     with _open_store(ctx) as store:
         try:
             program = store.add_program(
-                name, scope.to_json(),
-                platform=platform, rate_limit=rate_limit, concurrency=concurrency,
+                name,
+                scope.to_json(),
+                platform=platform,
+                rate_limit=rate_limit,
+                concurrency=concurrency,
             )
         except (DuplicateError, ValueError) as exc:
             _fail(str(exc))
@@ -170,6 +237,7 @@ def program_add(
         f"{len(scope.in_scope)} in-scope, {len(scope.out_of_scope)} out-of-scope rules; "
         f"{program.rate_limit} req/s, concurrency {program.concurrency}"
     )
+    _print_scope(scope)
 
 
 @program_app.command("list")
@@ -178,7 +246,9 @@ def program_list(ctx: typer.Context) -> None:
     with _open_store(ctx) as store:
         programs = store.list_programs()
     if not programs:
-        typer.echo("no programs; add one with: rp program add --name X --scope-file scope.txt")
+        typer.echo(
+            "no programs; add one with: redbounty program add --name X --scope-file scope.txt"
+        )
         return
     for program in programs:
         typer.echo(
@@ -194,7 +264,7 @@ def _gate(store: Store, program: str) -> ScopeGate:
     try:
         return load_gate(store, program)
     except NotFoundError as exc:
-        _fail(f"{exc}; see: rp program list")
+        _fail(f"{exc}; see: redbounty program list")
     except ScopeParseError as exc:
         _fail(f"stored scope for {program!r} is unusable: {exc}")
 
@@ -207,14 +277,7 @@ def scope_show(
     """Print a program's scope rules."""
     with _open_store(ctx) as store:
         scope: Scope = _gate(store, program).scope
-    typer.echo("in scope:")
-    for rule in scope.in_scope:
-        typer.echo(f"  {rule}")
-    typer.echo("out of scope:")
-    for rule in scope.out_of_scope:
-        typer.echo(f"  {rule}")
-    if not scope.out_of_scope:
-        typer.echo("  (none)")
+    _print_scope(scope)
 
 
 @scope_app.command("check")
@@ -229,18 +292,64 @@ def scope_check(
     """
     with _open_store(ctx) as store:
         gate = _gate(store, program)
+    _run_gate(gate, targets)
+
+
+def _run_gate(gate: ScopeGate, targets: list[str]) -> None:
+    """Print one verdict per target; exit 3 if the gate refused any of them."""
     refused = 0
     for target in targets:
         try:
             cleared = gate.enforce(target)
         except ScopeViolation as exc:
             refused += 1
-            typer.echo(f"REFUSE  {target}  ({exc.decision.reason})", err=True)
+            typer.echo(f"{_red('REFUSE')}  {target}  ({exc.decision.reason})", err=True)
         else:
-            typer.echo(f"ALLOW   {cleared.host}  (rule {cleared.rule})")
+            typer.echo(f"{_green('ALLOW')}   {cleared.host}  (rule {cleared.rule})")
     if refused:
         typer.echo(f"{refused} of {len(targets)} target(s) refused", err=True)
         raise typer.Exit(EXIT_SCOPE_REFUSED)
+
+
+@scope_app.command("lint")
+def scope_lint(
+    scope_file: Annotated[
+        Path,
+        typer.Argument(exists=True, dir_okay=False, readable=True, help="Scope file to validate."),
+    ],
+    targets_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--targets",
+            exists=True,
+            dir_okay=False,
+            readable=True,
+            help="File with one host or URL per line to run through the gate.",
+        ),
+    ] = None,
+) -> None:
+    """Validate a scope file and, optionally, a target list against it.
+
+    Uses no database and sends no traffic, so it suits CI. Exits 1 if the
+    scope file is invalid and 3 if any listed target is out of scope.
+    """
+    scope = _read_scope(scope_file)
+    typer.echo(
+        f"{scope_file.name}: {len(scope.in_scope)} in-scope, "
+        f"{len(scope.out_of_scope)} out-of-scope rules"
+    )
+    _print_scope(scope)
+    if targets_file is None:
+        return
+    try:
+        lines = targets_file.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        _fail(f"cannot read {targets_file}: {exc}")
+    targets = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    if not targets:
+        _fail(f"{targets_file} lists no targets")
+    _run_gate(ScopeGate(scope_file.stem, scope), targets)
+    typer.echo(f"all {len(targets)} target(s) in scope")
 
 
 # -- recon -----------------------------------------------------------------
@@ -251,7 +360,8 @@ def _csv(value: str) -> tuple[str, ...]:
 
 
 def _print_run(report: RunReport) -> None:
-    typer.echo(f"run #{report.run_id} for {report.program}: {report.status}")
+    status = _STATUS_STYLE.get(report.status, str)(report.status)
+    typer.echo(f"run #{report.run_id} for {report.program}: {status}")
     for stage in report.stages:
         if stage.status == "skipped":
             summary = stage.detail
@@ -265,7 +375,8 @@ def _print_run(report: RunReport) -> None:
             summary += f", {stage.refused} dropped (not a cleared host)"
         if stage.status == "failed":
             summary += f"  [{stage.detail}]"
-        typer.echo(f"  {stage.tool:<10} {stage.status:<10} {summary}")
+        status = _STATUS_STYLE.get(stage.status, str)(f"{stage.status:<10}")
+        typer.echo(f"  {stage.tool:<10} {status} {summary}")
     typer.echo(
         f"new assets: {report.new_assets}   new findings: {report.new_findings}   "
         f"no longer seen: {report.gone}"
@@ -285,7 +396,7 @@ def recon_run(
         typer.Option(
             "--target",
             help="Limit the run to this in-scope host (repeatable). "
-                 "A host outside scope aborts the run.",
+            "A host outside scope aborts the run.",
         ),
     ] = None,
     severity: Annotated[
@@ -303,8 +414,11 @@ def recon_run(
     """
     try:
         options = ReconOptions(
-            tools=_csv(tools), severities=_csv(severity), crawl_depth=depth,
-            timeout=float(timeout), targets=tuple(target or ()),
+            tools=_csv(tools),
+            severities=_csv(severity),
+            crawl_depth=depth,
+            timeout=float(timeout),
+            targets=tuple(target or ()),
         )
     except ValueError as exc:
         _fail(str(exc))
@@ -314,7 +428,14 @@ def recon_run(
     if unusable:
         for status in unusable:
             typer.echo(f"error: {status.name} {status.detail}", err=True)
-        _fail("required tools are unavailable; install them or narrow --tools. See: rp doctor")
+        _fail(
+            "required tools are unavailable; install them or narrow --tools. See: redbounty doctor"
+        )
+    unsafe = risky_tool_settings(options.tools)
+    if unsafe:
+        for problem in unsafe:
+            typer.echo(f"{_red('error:')} {problem}", err=True)
+        _fail("a tool's own config file overrides the safe settings; nothing was started")
     runner = SubprocessRunner({s.name: s.path for s in statuses if s.path is not None})
 
     with _open_store(ctx) as store:
@@ -324,14 +445,14 @@ def recon_run(
         try:
             report = pipeline.run()
         except ScopeViolation as exc:
-            typer.echo(f"REFUSED: {exc}", err=True)
+            typer.echo(f"{_red('REFUSED:')} {exc}", err=True)
             raise typer.Exit(EXIT_SCOPE_REFUSED) from exc
         except ReconError as exc:
             _fail(str(exc))
     _print_run(report)
     if report.status != "completed":
         raise typer.Exit(EXIT_ERROR)
-    typer.echo(f"next: rp diff {record.name}")
+    typer.echo(f"next: redbounty diff {record.name}")
 
 
 # -- diff ------------------------------------------------------------------
@@ -340,7 +461,9 @@ def recon_run(
 def _print_diff(program: str, result: DiffResult, only: str | None, show_gone: bool) -> None:
     run = result.run
     if result.previous is None:
-        typer.echo(f"{program}: run #{run.id} ({_when(run.started_at)}) is the first run (baseline)")
+        typer.echo(
+            f"{program}: run #{run.id} ({_when(run.started_at)}) is the first run (baseline)"
+        )
     else:
         typer.echo(
             f"{program}: run #{run.id} ({_when(run.started_at)}) "
@@ -355,14 +478,16 @@ def _print_diff(program: str, result: DiffResult, only: str | None, show_gone: b
     for kind, assets in shown.items():
         typer.echo(f"\n{kind} ({len(assets)})")
         for asset in assets:
-            typer.echo(f"  + {asset.value}  [{asset.source}]")
+            typer.echo(f"  {_green('+')} {asset.value}  {_dim(f'[{asset.source}]')}")
 
-    if result.gone_count:
-        typer.echo(f"\nno longer seen: {result.gone_count}" + ("" if show_gone else "  (--gone to list)"))
+    gone = {kind: assets for kind, assets in result.gone.items() if only in (None, kind)}
+    gone_count = sum(len(assets) for assets in gone.values())
+    if gone_count:
+        typer.echo(f"\nno longer seen: {gone_count}" + ("" if show_gone else "  (--gone to list)"))
         if show_gone:
-            for kind, assets in result.gone.items():
+            for kind, assets in gone.items():
                 for asset in assets:
-                    typer.echo(f"  - {kind}  {asset.value}")
+                    typer.echo(f"  {_red('-')} {kind}  {asset.value}")
     typer.echo(f"\n{result.total_assets} assets tracked in total")
 
 
@@ -386,7 +511,7 @@ def diff_command(
         try:
             result = diff_run(store, record.id, run)
         except DiffError as exc:
-            _fail(f"{exc}; run: rp recon run {record.name}")
+            _fail(f"{exc}; run: redbounty recon run {record.name}")
     _print_diff(record.name, result, type_, gone)
 
 
@@ -395,9 +520,9 @@ def diff_command(
 
 def _print_finding_row(finding: Finding, program: str) -> None:
     cwe = finding.cwe or "-"
+    severity = _SEVERITY_STYLE.get(finding.severity, str)(f"{finding.severity:<8}")
     typer.echo(
-        f"{finding.id:>4}  {finding.status:<9} {finding.severity:<8} {cwe:<8} "
-        f"{program:<12} {finding.title}"
+        f"{finding.id:>4}  {finding.status:<9} {severity} {cwe:<8} {program:<12} {finding.title}"
     )
 
 
@@ -420,7 +545,9 @@ def finding_add(
             )
         except (ValueError, findings.FindingError) as exc:
             _fail(str(exc))
-    typer.echo(f"added finding #{finding.id} [{finding.status}, {finding.severity}] {finding.title}")
+    typer.echo(
+        f"added finding #{finding.id} [{finding.status}, {finding.severity}] {finding.title}"
+    )
 
 
 @finding_app.command("update")
@@ -437,13 +564,20 @@ def finding_update(
     note: Annotated[str | None, typer.Option("--note", help="Append a dated note.")] = None,
 ) -> None:
     """Change a finding's status or details. Notes are appended."""
+    if cwe is not None and not cwe.strip():
+        _fail("--cwe needs a value such as CWE-79; a CWE cannot be cleared, only replaced")
     if all(value is None for value in (status, severity, title, cwe, note)):
         _fail("nothing to update; pass at least one of --status/--severity/--title/--cwe/--note")
     with _open_store(ctx) as store:
         try:
             finding = findings.update_finding(
-                store, finding_id,
-                status=status, severity=severity, title=title, cwe=cwe, note=note,
+                store,
+                finding_id,
+                status=status,
+                severity=severity,
+                title=title,
+                cwe=cwe,
+                note=note,
             )
         except (ValueError, NotFoundError, findings.FindingError) as exc:
             _fail(str(exc))
@@ -510,9 +644,18 @@ def demo(ctx: typer.Context) -> None:
         try:
             reports = seed_demo(store, config.home_dir() / "raw")
         except DemoExists as exc:
-            _fail(f"{exc}; try: rp diff {DEMO_PROGRAM}")
+            _fail(f"{exc}; try: redbounty diff {DEMO_PROGRAM}")
     typer.echo(f"seeded program {DEMO_PROGRAM!r} from canned tool output (no network activity)\n")
     for report in reports:
         _print_run(report)
         typer.echo("")
-    typer.echo(f"next: rp diff {DEMO_PROGRAM}")
+    typer.echo(f"next: redbounty diff {DEMO_PROGRAM}")
+
+
+def run() -> None:
+    """Console entry point: the Typer app, with database errors as one line."""
+    try:
+        app()
+    except sqlite3.Error as exc:
+        typer.echo(f"error: database: {exc}", err=True)
+        sys.exit(EXIT_ERROR)

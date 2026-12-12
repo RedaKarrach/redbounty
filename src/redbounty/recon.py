@@ -3,7 +3,7 @@
 The tools are external binaries run as subprocesses; nothing is bundled or
 reimplemented. Scope is enforced at three points:
 
-* Hosts become targets only as :class:`~reconpilot.scope.ScopedHost` values,
+* Hosts become targets only as :class:`~redbounty.scope.ScopedHost` values,
   which the gate alone can create. Discovered subdomains go through
   ``ScopeGate.partition`` before any later stage sees them.
 * Every line written to a tool's target list is passed through
@@ -18,20 +18,24 @@ and with DoS / fuzzing / intrusive tags excluded.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Protocol
 from urllib.parse import parse_qsl, urlsplit
 
-from reconpilot import findings
-from reconpilot.logs import get_logger, log_event
-from reconpilot.scope import (
+from redbounty import findings
+from redbounty.logs import get_logger, log_event
+from redbounty.scope import (
     InvalidTarget,
     ScopedDomain,
     ScopedHost,
@@ -39,7 +43,7 @@ from reconpilot.scope import (
     ScopeViolation,
     normalize_host,
 )
-from reconpilot.store import SEVERITIES, Program, Store
+from redbounty.store import SEVERITIES, Program, Store
 
 _log = get_logger("recon")
 
@@ -51,16 +55,43 @@ NUCLEI_EXCLUDED_TAGS: Final = ("dos", "fuzz", "fuzzing", "intrusive")
 NUCLEI_FORBIDDEN_FLAGS: Final = frozenset(
     {"-dast", "-fuzz", "-headless", "-code", "-itags", "-include-tags", "-fr", "-follow-redirects"}
 )
-_GONE_TYPE_BY_TOOL: Final = {
-    "subfinder": "subdomain", "httpx": "host", "katana": "endpoint", "gau": "url",
-}
+# REDBOUNTY_HTTPX=/path/to/httpx (and likewise per tool) picks the binary to run.
+TOOL_ENV_PREFIX: Final = "REDBOUNTY_"
+# Kali and Debian package ProjectDiscovery httpx as httpx-toolkit, because the
+# Python HTTP client already owns the command name httpx there.
+_ALTERNATE_NAMES: Final = {"httpx": ("httpx", "httpx-toolkit")}
+_PYTHON_HTTPX_MARKERS: Final = (
+    "usage: httpx [options] url",
+    "no such option",
+    "the httpx command line client could not run",
+    "httpx[cli]",
+)
 _STATIC_SUFFIXES: Final = frozenset(
-    ".png .jpg .jpeg .gif .svg .ico .webp .bmp .css .woff .woff2 .ttf .eot .otf "
-    ".mp3 .mp4 .avi .mov .webm".split()
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".svg",
+        ".ico",
+        ".webp",
+        ".bmp",
+        ".css",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".otf",
+        ".mp3",
+        ".mp4",
+        ".avi",
+        ".mov",
+        ".webm",
+    }
 )
 _DEFAULT_PORTS: Final = {"http": 80, "https": 443}
-_PARAM_RE: Final = re.compile(r"^[\w.\-\[\]]{1,64}$")
-_SLUG_RE: Final = re.compile(r"[^a-z0-9._-]+")
+_PARAM_RE: Final = re.compile(r"[\w.\-\[\]]{1,64}")
+_SLUG_RE: Final = re.compile(r"[^a-z0-9_-]+")
 
 
 class ReconError(Exception):
@@ -90,15 +121,26 @@ def _probe_httpx(path: str) -> str | None:
     """
     try:
         proc = subprocess.run(
-            [path, "-version"], capture_output=True, text=True, timeout=15,
-            stdin=subprocess.DEVNULL, check=False,
+            [path, "-version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"could not be run: {exc}"
     banner = f"{proc.stdout}\n{proc.stderr}".lower()
-    if "usage: httpx [options] url" in banner or "no such option" in banner:
+    if any(marker in banner for marker in _PYTHON_HTTPX_MARKERS):
         return "is the Python 'httpx' client, not ProjectDiscovery httpx"
     return None
+
+
+def tool_env_var(name: str) -> str:
+    """Environment variable that overrides where ``name`` is looked up."""
+    return f"{TOOL_ENV_PREFIX}{name.upper()}"
 
 
 def detect_tools(
@@ -106,16 +148,43 @@ def detect_tools(
     *,
     which: Callable[[str], str | None] = shutil.which,
     probe_httpx: Callable[[str], str | None] = _probe_httpx,
+    environ: Mapping[str, str] | None = None,
 ) -> list[ToolStatus]:
-    """Locate the external binaries. Never raises; missing tools are reported."""
+    """Locate the external binaries. Never raises; missing tools are reported.
+
+    A tool is taken from ``REDBOUNTY_<TOOL>`` when that is set, otherwise from
+    PATH. For httpx every candidate is probed, and the first one that is not
+    the Python client wins.
+    """
+    env = os.environ if environ is None else environ
     statuses: list[ToolStatus] = []
     for name in names:
-        path = which(name)
-        if path is None:
+        variable = tool_env_var(name)
+        override = env.get(variable, "").strip()
+        if override:
+            found = which(override)
+            if found is None:
+                detail = f"{variable}={override!r} is not an executable file"
+                statuses.append(ToolStatus(name, None, False, detail))
+                continue
+            candidates = [found]
+        else:
+            located = (which(alias) for alias in _ALTERNATE_NAMES.get(name, (name,)))
+            candidates = [path for path in located if path is not None]
+        if not candidates:
             statuses.append(ToolStatus(name, None, False, "not found on PATH"))
             continue
-        problem = probe_httpx(path) if name == "httpx" else None
-        statuses.append(ToolStatus(name, path, problem is None, problem or ""))
+        rejected: list[tuple[str, str]] = []
+        for candidate in candidates:
+            problem = probe_httpx(candidate) if name == "httpx" else None
+            if problem is None:
+                statuses.append(ToolStatus(name, candidate, True))
+                break
+            rejected.append((candidate, problem))
+        else:
+            path, problem = rejected[0]
+            detail = f"{problem}; set {variable} to the right binary"
+            statuses.append(ToolStatus(name, path, False, detail))
     return statuses
 
 
@@ -127,6 +196,7 @@ class ToolResult:
     returncode: int
     stdout: str
     stderr: str = ""
+    timed_out: bool = False  # stopped by the runner; stdout is what it printed until then
 
 
 class ToolRunner(Protocol):
@@ -136,7 +206,11 @@ class ToolRunner(Protocol):
 
 
 class SubprocessRunner:
-    """Runs the real binaries. No shell; arguments are passed as a list."""
+    """Runs the real binaries. No shell; arguments are passed as a list.
+
+    Each tool gets its own process group, so a timeout or Ctrl+C stops the
+    tool and anything it started (a ``.cmd`` shim's real process included).
+    """
 
     def __init__(self, paths: Mapping[str, str]) -> None:
         self._paths = dict(paths)
@@ -148,20 +222,70 @@ class SubprocessRunner:
         if path is None:
             raise ToolError(f"{tool} is not installed")
         try:
-            proc = subprocess.run(
-                [path, *argv],
-                input=stdin,
-                # Several of these tools read targets from stdin when it is a
-                # pipe; give them an empty one unless we mean to feed them.
-                stdin=None if stdin is not None else subprocess.DEVNULL,
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout, check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ToolError(f"{tool} timed out after {timeout:.0f}s") from exc
+            proc = _spawn([path, *argv], feed=stdin is not None)
         except OSError as exc:
             raise ToolError(f"{tool} could not be started: {exc}") from exc
-        return ToolResult(proc.returncode, proc.stdout, proc.stderr)
+        try:
+            stdout, stderr = proc.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:  # something still holds the pipes
+                stdout, stderr = "", ""
+            note = f"redbounty: {tool} stopped after {timeout:.0f}s (timeout)"
+            return ToolResult(-1, stdout or "", f"{stderr or ''}\n{note}".lstrip(), timed_out=True)
+        except BaseException:
+            _kill_tree(proc)  # Ctrl+C or an internal error must not leave a scanner running
+            raise
+        return ToolResult(proc.returncode, stdout, stderr)
+
+
+def _spawn(command: list[str], *, feed: bool) -> subprocess.Popen[str]:
+    # Several of these tools read targets from stdin when it is a pipe; they
+    # get an empty one unless there is something to feed them.
+    stdin = subprocess.PIPE if feed else subprocess.DEVNULL
+    if sys.platform == "win32":
+        return subprocess.Popen(
+            command,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+    return subprocess.Popen(
+        command,
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+
+
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    """Stop ``proc`` and every process it started."""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        taskkill = shutil.which("taskkill")
+        if taskkill is not None:
+            subprocess.run(
+                [taskkill, "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+    else:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    if proc.poll() is None:
+        proc.kill()
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,8 +336,15 @@ def subfinder_argv(root: ScopedDomain) -> list[str]:
 def httpx_argv(targets: Path, limits: Limits) -> list[str]:
     # No -fr: redirects are not followed, so a probe stays on the host it was given.
     return [
-        "-silent", "-duc", "-json", "-l", str(targets),
-        "-rl", str(limits.rate_limit), "-t", str(limits.concurrency),
+        "-silent",
+        "-duc",
+        "-json",
+        "-l",
+        str(targets),
+        "-rl",
+        str(limits.rate_limit),
+        "-t",
+        str(limits.concurrency),
     ]
 
 
@@ -221,8 +352,20 @@ def katana_argv(targets: Path, limits: Limits, depth: int) -> list[str]:
     # -fs fqdn: crawl stays on the exact hostname. katana's default (rdn) would
     # wander onto sibling subdomains, which may be out of scope.
     return [
-        "-silent", "-duc", "-list", str(targets), "-d", str(depth), "-fs", "fqdn",
-        "-rl", str(limits.rate_limit), "-c", str(limits.concurrency), "-p", "1",
+        "-silent",
+        "-duc",
+        "-list",
+        str(targets),
+        "-d",
+        str(depth),
+        "-fs",
+        "fqdn",
+        "-rl",
+        str(limits.rate_limit),
+        "-c",
+        str(limits.concurrency),
+        "-p",
+        "1",
     ]
 
 
@@ -234,13 +377,24 @@ def gau_argv(limits: Limits) -> list[str]:
 def nuclei_argv(targets: Path, limits: Limits, severities: Sequence[str]) -> list[str]:
     _check_severities(severities)
     argv = [
-        "-silent", "-duc", "-jsonl", "-l", str(targets),
-        "-s", ",".join(severities),
-        "-etags", ",".join(NUCLEI_EXCLUDED_TAGS),
+        "-silent",
+        "-duc",
+        "-jsonl",
+        "-l",
+        str(targets),
+        "-s",
+        ",".join(severities),
+        "-etags",
+        ",".join(NUCLEI_EXCLUDED_TAGS),
         "-ni",  # no interactsh: no OAST templates, nothing sent to a third party
         "-dr",  # no redirects: an http template cannot be led to another host
         # -c templates in parallel x -bs hosts per template = open connections
-        "-rl", str(limits.rate_limit), "-c", str(limits.concurrency), "-bs", "1",
+        "-rl",
+        str(limits.rate_limit),
+        "-c",
+        str(limits.concurrency),
+        "-bs",
+        "1",
     ]
     forbidden = NUCLEI_FORBIDDEN_FLAGS.intersection(argv)
     if forbidden:
@@ -287,7 +441,7 @@ def parse_url(raw: str) -> ParsedUrl | None:
         netloc = f"{netloc}:{port}"
     base = f"{parts.scheme}://{netloc}"
     names = {name for name, _ in parse_qsl(parts.query, keep_blank_values=True)}
-    params = tuple(sorted(name for name in names if _PARAM_RE.match(name)))
+    params = tuple(sorted(name for name in names if _PARAM_RE.fullmatch(name)))
     return ParsedUrl(host, base, f"{base}{parts.path or '/'}", params)
 
 
@@ -335,7 +489,8 @@ def parse_nuclei(stdout: str) -> list[NucleiHit]:
         matched_at = record.get("matched-at") or record.get("matched") or record.get("host")
         if not isinstance(template_id, str) or not isinstance(matched_at, str):
             continue
-        info = record.get("info") if isinstance(record.get("info"), dict) else {}
+        raw_info = record.get("info")
+        info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
         severity = str(info.get("severity", "info")).lower()
         classification = info.get("classification")
         cwe_field = classification.get("cwe-id") if isinstance(classification, dict) else None
@@ -432,18 +587,30 @@ class ReconPipeline:
 
     def run(self) -> RunReport:
         """Run the selected stages once. Raises ScopeViolation on a refused target."""
+        # A run that was killed outright never closed its rows. Close them, so
+        # they count as failed runs instead of staying "running" for ever.
+        self.store.fail_unfinished_scans(self.program.id)
         run_scan = self.store.start_scan(self.program.id, PIPELINE)
-        slug = _SLUG_RE.sub("-", self.program.name.lower()).strip("-") or "program"
-        raw_dir = self.raw_root / slug / f"run-{run_scan.id:05d}"
-        raw_dir.mkdir(parents=True, exist_ok=True)
+        # The id keeps the folder unique and off reserved names (nul, con, ..).
+        slug = _SLUG_RE.sub("-", self.program.name.lower()).strip("-")[:40] or "program"
+        raw_dir = self.raw_root / f"{slug}-{self.program.id}" / f"run-{run_scan.id:05d}"
         report = self._report = RunReport(self.program.name, run_scan.id, raw_dir)
-        log_event(
-            _log, logging.INFO, "recon.run.start",
-            program=self.program.name, run=run_scan.id, tools=list(self.options.tools),
-            rate_limit=self.limits.rate_limit, concurrency=self.limits.concurrency,
-        )
         status = "failed"
         try:
+            try:
+                raw_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ReconError(f"cannot create the raw output folder {raw_dir}: {exc}") from exc
+            log_event(
+                _log,
+                logging.INFO,
+                "recon.run.start",
+                program=self.program.name,
+                run=run_scan.id,
+                tools=list(self.options.tools),
+                rate_limit=self.limits.rate_limit,
+                concurrency=self.limits.concurrency,
+            )
             hosts = self._collect_hosts()
             if not hosts:
                 raise ReconError(
@@ -465,9 +632,14 @@ class ReconPipeline:
             report.status = status
             self.store.finish_scan(run_scan.id, status, raw_path=str(raw_dir))
             log_event(
-                _log, logging.INFO, "recon.run.finish",
-                program=self.program.name, run=run_scan.id, status=status,
-                new_assets=report.new_assets, new_findings=report.new_findings,
+                _log,
+                logging.INFO,
+                "recon.run.finish",
+                program=self.program.name,
+                run=run_scan.id,
+                status=status,
+                new_assets=report.new_assets,
+                new_findings=report.new_findings,
             )
         return report
 
@@ -502,9 +674,16 @@ class ReconPipeline:
             self.store.finish_scan(scan.id, status)
         self._current.stages.append(report)
         log_event(
-            _log, logging.INFO if report.status == "completed" else logging.WARNING,
-            "recon.stage.finish", program=self.program.name, tool=tool, status=report.status,
-            seen=report.seen, new=report.new, refused=report.refused, detail=report.detail,
+            _log,
+            logging.INFO if report.status == "completed" else logging.WARNING,
+            "recon.stage.finish",
+            program=self.program.name,
+            tool=tool,
+            status=report.status,
+            seen=report.seen,
+            new=report.new,
+            refused=report.refused,
+            detail=report.detail,
         )
         return report
 
@@ -513,8 +692,12 @@ class ReconPipeline:
     ) -> str:
         """Run a tool, keep its raw output, and return stdout."""
         log_event(
-            _log, logging.INFO, "recon.tool.start",
-            program=self.program.name, tool=tool, argv=argv,
+            _log,
+            logging.INFO,
+            "recon.tool.start",
+            program=self.program.name,
+            tool=tool,
+            argv=argv,
         )
         result = self.runner.run(tool, argv, stdin=stdin, timeout=self.options.timeout)
         with (self._current.raw_dir / f"{tool}.out").open("a", encoding="utf-8") as handle:
@@ -522,7 +705,10 @@ class ReconPipeline:
         if result.stderr.strip():
             with (self._current.raw_dir / f"{tool}.err").open("a", encoding="utf-8") as handle:
                 handle.write(result.stderr)
-        if result.returncode != 0:
+        if result.timed_out:
+            report.status = "failed"
+            report.detail = f"stopped after {self.options.timeout:.0f}s; partial output kept"
+        elif result.returncode != 0:
             tail = result.stderr.strip().splitlines()[-1:] or ["no error output"]
             report.status = "failed"
             report.detail = f"exit {result.returncode}: {tail[0][:200]}"
@@ -533,11 +719,20 @@ class ReconPipeline:
 
         The inputs were already cleared upstream; a refusal at this point means
         a bug, and it stops the run rather than letting the target through.
+        What is written is the gate's own canonical form, never the caller's
+        string: a bare host as the gate returned it (IPv6 in brackets), a URL
+        only if it is exactly ``scheme://host[:port]`` of a cleared host.
         """
         lines: list[str] = []
         for target in dict.fromkeys(targets):
-            self.gate.enforce(target)
-            lines.append(target)
+            scoped = self.gate.enforce(target)
+            if "://" in target:
+                parsed = parse_url(target)
+                if parsed is None or parsed.base != target or parsed.host != scoped.host:
+                    raise ReconError(f"internal error: {target!r} is not a canonical base URL")
+                lines.append(parsed.base)
+            else:
+                lines.append(f"[{scoped.host}]" if ":" in scoped.host else scoped.host)
         path = self._current.raw_dir / f"{tool}.targets.txt"
         path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
         return path, lines
@@ -568,10 +763,17 @@ class ReconPipeline:
         elif not roots:
             self._skip("subfinder", "scope has no wildcard to enumerate")
         else:
+
             def body(report: StageReport) -> None:
                 found: list[str] = []
                 for root in roots:
-                    found.extend(parse_lines(self._invoke("subfinder", subfinder_argv(root), report)))
+                    # One root failing must not lose what the others returned.
+                    try:
+                        stdout = self._invoke("subfinder", subfinder_argv(root), report)
+                    except ToolError as exc:
+                        report.status, report.detail = "failed", f"{root.domain}: {exc}"
+                        continue
+                    found.extend(parse_lines(stdout))
                 cleared, refused = self.gate.partition(found)
                 report.refused = len(refused)
                 report.new, report.seen = self.store.upsert_assets(
@@ -602,15 +804,21 @@ class ReconPipeline:
         def body(report: StageReport) -> None:
             path, _ = self._targets("httpx", hosts)
             stdout = self._invoke("httpx", httpx_argv(path, self.limits), report)
+            answered: list[str] = []
             for url in parse_httpx(stdout):
                 parsed = parse_url(url)
                 if parsed is None or parsed.host not in hosts:
                     report.refused += 1
                     continue
                 live.append(parsed.base)
+                answered.append(parsed.host)
             report.new, report.seen = self.store.upsert_assets(
                 self.program.id, "host", live, "httpx"
             )
+            # A name that answers is still there, whether or not a passive
+            # source listed it this time; see _mark_gone.
+            names = [host for host in answered if not _is_ip(host)]
+            self.store.upsert_assets(self.program.id, "subdomain", names, "httpx")
 
         self._stage("httpx", body)
         return list(dict.fromkeys(live))
@@ -641,8 +849,13 @@ class ReconPipeline:
         report.new, report.seen = new_paths + new_params, seen_paths + seen_params
         if report.refused:
             log_event(
-                _log, logging.WARNING, "recon.output_dropped", program=self.program.name,
-                tool=tool, count=report.refused, reason="host was not a cleared target",
+                _log,
+                logging.WARNING,
+                "recon.output_dropped",
+                program=self.program.name,
+                tool=tool,
+                count=report.refused,
+                reason="host was not a cleared target",
             )
 
     def _crawl(self, live: Sequence[str], hosts: Mapping[str, ScopedHost]) -> None:
@@ -705,11 +918,14 @@ class ReconPipeline:
                 if hit.matcher:
                     title += f" ({hit.matcher})"
                 created = findings.record_tool_hit(
-                    self.store, self.program.id,
+                    self.store,
+                    self.program.id,
                     title=f"{title} on {location}",
-                    severity=hit.severity, cwe=hit.cwe,
+                    severity=hit.severity,
+                    cwe=hit.cwe,
                     asset_id=asset.id if asset else None,
-                    note=f"nuclei matched at {hit.matched_at}. Unverified: confirm manually.",
+                    note=f"nuclei matched at {hit.matched_at[:300]}. Unverified: confirm manually.",
+                    key=f"nuclei:{hit.template_id}:{hit.matcher or ''}:{location}",
                 )
                 if created is not None:
                     report.new += 1
@@ -718,8 +934,21 @@ class ReconPipeline:
         self._stage("nuclei", body)
 
     def _mark_gone(self, run_started: str) -> int:
+        """Flag what this run looked for and did not find.
+
+        A host is gone when httpx ran to completion and it did not answer. A
+        subdomain is gone when, in the same run, subfinder no longer listed
+        it and it did not answer httpx either: passive sources drop names at
+        random, so their silence alone proves nothing. Endpoints, URLs and
+        parameters are never flagged, because crawl and archive coverage
+        changes from run to run.
+        """
         completed = {s.tool for s in self._current.stages if s.status == "completed"}
-        types = [kind for tool, kind in _GONE_TYPE_BY_TOOL.items() if tool in completed]
+        types: list[str] = []
+        if "httpx" in completed:
+            types.append("host")
+            if "subfinder" in completed:
+                types.append("subdomain")
         return self.store.mark_assets_gone(self.program.id, types, run_started)
 
 
@@ -730,3 +959,76 @@ def _is_ip(host: str) -> bool:
 def _host_of(url: str) -> str | None:
     parsed = parse_url(url)
     return parsed.host if parsed else None
+
+
+# -- the tools' own config files -------------------------------------------
+
+# The ProjectDiscovery tools merge a per-user config file into their flags.
+# These settings would undo what the command lines above rely on: a probe or
+# a template following a redirect off the cleared host, extra targets, or a
+# mode this tool must not run. Keys are the tools' long flag names.
+RISKY_TOOL_SETTINGS: Final[dict[str, tuple[str, ...]]] = {
+    "subfinder": ("domain", "list"),
+    "httpx": ("follow-redirects", "follow-host-redirects", "list", "target"),
+    "katana": ("automatic-form-fill", "headless", "list"),
+    "nuclei": (
+        "follow-redirects",
+        "follow-host-redirects",
+        "headless",
+        "dast",
+        "code",
+        "include-tags",
+        "list",
+        "target",
+    ),
+}
+_CONFIG_LINE_RE: Final = re.compile(r"(?P<key>[A-Za-z][\w-]*)\s*:\s*(?P<value>.*)")
+_OFF_VALUES: Final = frozenset({"", "false", "no", "off", "0", "[]", "null", "~", '""', "''"})
+
+
+def tool_config_dirs(environ: Mapping[str, str] | None = None) -> list[Path]:
+    """Folders where a per-user ``<tool>/config.yaml`` may live on this system."""
+    env = os.environ if environ is None else environ
+    home = Path.home()
+    candidates = [
+        Path(env["XDG_CONFIG_HOME"]) if env.get("XDG_CONFIG_HOME") else None,
+        home / ".config",
+        home / "Library" / "Application Support",
+        Path(env["APPDATA"]) if env.get("APPDATA") else None,
+    ]
+    return list(dict.fromkeys(path for path in candidates if path is not None))
+
+
+def risky_tool_settings(
+    tools: Sequence[str], config_dirs: Sequence[Path] | None = None
+) -> list[str]:
+    """Settings in the tools' own config files that would defeat the safe command lines.
+
+    Returns one sentence per problem; empty when there is none. A file that
+    cannot be read is reported too, because it cannot be vouched for.
+    """
+    problems: list[str] = []
+    for tool in tools:
+        risky = RISKY_TOOL_SETTINGS.get(tool, ())
+        for folder in tool_config_dirs() if config_dirs is None else config_dirs:
+            path = folder / tool / "config.yaml"
+            if not path.is_file():
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+            except OSError as exc:
+                problems.append(f"{tool}: cannot read {path}: {exc}")
+                continue
+            for index, line in enumerate(lines):
+                match = _CONFIG_LINE_RE.fullmatch(line.split(" #", 1)[0].rstrip())
+                if match is None or match["key"].lower() not in risky:
+                    continue
+                value = match["value"].strip().lower()
+                following = lines[index + 1] if index + 1 < len(lines) else ""
+                has_list = value == "" and following.lstrip().startswith("-")
+                if value not in _OFF_VALUES or has_list:
+                    problems.append(
+                        f"{tool}: {path} sets '{match['key']}', which would take {tool} "
+                        "beyond what redbounty asked of it. Comment that line out."
+                    )
+    return problems

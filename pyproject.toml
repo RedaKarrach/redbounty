@@ -1,28 +1,107 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "reconpilot"
-version = "0.1.0"
-description = "Scope-gated recon, change detection and finding tracking for authorized bug-bounty programs."
+name = "redbounty"
+dynamic = ["version"]
+description = "Scope-gated recon for authorized bug bounty: a hard scope gate in front of subfinder, httpx, katana, gau and nuclei, a diff between scans, and a finding tracker."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-    "typer>=0.12",
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Reda Karrach" }]
+keywords = [
+  "bug-bounty",
+  "recon",
+  "scope",
+  "attack-surface",
+  "nuclei",
+  "subfinder",
+  "httpx",
+  "katana",
+  "yeswehack",
+  "security",
 ]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Information Technology",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Typing :: Typed",
+]
+dependencies = ["typer>=0.12"]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8",
+  "build>=1.2",
+  "mypy>=1.11",
+  "pytest>=8.2",
+  "ruff>=0.6",
 ]
+# Only for rebuilding the artwork and the demo GIF under docs/.
+docs = ["pillow>=11"]
 
 [project.scripts]
-rp = "reconpilot.cli:app"
+redbounty = "redbounty.cli:run"
+rb = "redbounty.cli:run"
+
+[project.urls]
+Homepage = "https://github.com/RedaKarrach/redbounty"
+Issues = "https://github.com/RedaKarrach/redbounty/issues"
+Changelog = "https://github.com/RedaKarrach/redbounty/blob/main/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "src/redbounty/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/reconpilot"]
+packages = ["src/redbounty"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/examples",
+  "/docs",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/SECURITY.md",
+  "/LICENSE",
+]
+exclude = ["/docs/assets"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "PTH", "N", "C4"]
+# ScopeViolation, InvalidTarget and friends read better without an Error suffix.
+ignore = ["N818"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S108", "S608"]
+# Only table names, column lists and "?" marks are ever formatted into SQL
+# here; every value is bound as a parameter.
+"src/redbounty/store.py" = ["S608"]
+# The recon module exists to start the five external tools. Every call passes
+# an argument list (never a shell string) built from scope-checked values.
+"src/redbounty/recon.py" = ["S603"]
+# Renders the artwork with a locally installed browser.
+"docs/**" = ["S603", "S607", "E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src/redbounty"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 addopts = "-ra"

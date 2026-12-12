@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from conftest import SCOPE_JSON, T0, FakeClock
 
-from reconpilot import store as store_module
-from reconpilot.store import (
+from redbounty import store as store_module
+from redbounty.store import (
     SCHEMA_VERSION,
     DuplicateError,
     NotFoundError,
@@ -16,6 +16,7 @@ from reconpilot.store import (
     StoreError,
     to_timestamp,
 )
+
 
 def test_opens_in_wal_mode_with_foreign_keys(store: Store) -> None:
     assert store.journal_mode == "wal"
@@ -26,7 +27,11 @@ def test_opens_in_wal_mode_with_foreign_keys(store: Store) -> None:
 def test_schema_has_the_expected_tables(store: Store) -> None:
     rows = store._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
     assert {row["name"] for row in rows} == {
-        "programs", "assets", "scans", "findings", "triage_runs",
+        "programs",
+        "assets",
+        "scans",
+        "findings",
+        "triage_runs",
     }
 
 
@@ -238,3 +243,38 @@ def test_a_scan_starts_strictly_after_earlier_sightings(store: Store) -> None:
 def test_naive_timestamps_are_rejected() -> None:
     with pytest.raises(ValueError):
         to_timestamp(datetime(2026, 1, 1))
+
+
+def test_timestamps_never_go_back_when_the_system_clock_does(tmp_path: Path) -> None:
+    path = tmp_path / "clock.db"
+    later = FakeClock(T0 + timedelta(hours=2))
+    with Store(path, clock=later) as first:
+        program = first.add_program("acme", SCOPE_JSON)
+        first.upsert_assets(program.id, "subdomain", ["a.example.com"], "test")
+    with Store(path, clock=FakeClock(T0)) as second:  # the clock stepped back two hours
+        scan = second.start_scan(program.id, "pipeline")
+        (asset,) = second.list_assets(program.id)
+        assert scan.started_at > asset.last_seen
+
+
+def test_scans_left_running_by_a_killed_process_are_closed(store: Store) -> None:
+    program = store.add_program("acme", SCOPE_JSON)
+    stuck = store.start_scan(program.id, "pipeline")
+    done = store.finish_scan(store.start_scan(program.id, "httpx").id, "completed")
+    assert store.fail_unfinished_scans(program.id) == 1
+    assert store.get_scan(stuck.id).status == "failed"
+    assert store.get_scan(stuck.id).finished_at is not None
+    assert store.get_scan(done.id).status == "completed"
+
+
+def test_gone_at_is_set_when_flagged_and_cleared_on_return(store: Store, clock: FakeClock) -> None:
+    program = store.add_program("acme", SCOPE_JSON)
+    store.upsert_assets(program.id, "host", ["https://a.example.com"], "test")
+    clock.advance(hours=1)
+    cutoff = store.now()
+    assert store.mark_assets_gone(program.id, ["host"], cutoff) == 1
+    (asset,) = store.list_assets(program.id)
+    assert asset.status == "gone" and asset.gone_at is not None and asset.gone_at > cutoff
+    store.upsert_assets(program.id, "host", ["https://a.example.com"], "test")
+    (asset,) = store.list_assets(program.id)
+    assert asset.status == "active" and asset.gone_at is None

@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 from conftest import SCOPE_JSON, FakeClock
 
-from reconpilot.demo import DEMO_PROGRAM, seed_demo
-from reconpilot.diff import RUN_TOOL, DiffError, diff_run, list_runs
-from reconpilot.store import Program, Scan, Store
+from redbounty.demo import DEMO_PROGRAM, seed_demo
+from redbounty.diff import RUN_TOOL, DiffError, diff_run, list_runs
+from redbounty.store import Program, Scan, Store
 
 
 @pytest.fixture()
@@ -17,8 +17,14 @@ def program(store: Store) -> Program:
     return store.add_program("acme", SCOPE_JSON)
 
 
-def run(store: Store, clock: FakeClock, program: Program, sightings: dict[str, list[str]],
-        *, status: str = "completed") -> Scan:
+def run(
+    store: Store,
+    clock: FakeClock,
+    program: Program,
+    sightings: dict[str, list[str]],
+    *,
+    status: str = "completed",
+) -> Scan:
     """Simulate one pipeline run that sights ``sightings`` (type -> values)."""
     clock.advance(hours=1)
     scan = store.start_scan(program.id, RUN_TOOL)
@@ -50,15 +56,25 @@ def test_first_run_is_a_baseline(store: Store, clock: FakeClock, program: Progra
 def test_only_assets_first_seen_in_the_latest_run_are_new(
     store: Store, clock: FakeClock, program: Program
 ) -> None:
-    first = run(store, clock, program, {
-        "subdomain": ["a.example.com"],
-        "endpoint": ["https://a.example.com/login"],
-    })
-    second = run(store, clock, program, {
-        "subdomain": ["a.example.com", "new.example.com"],  # a is re-seen
-        "endpoint": ["https://a.example.com/login", "https://a.example.com/admin"],
-        "param": ["https://a.example.com/admin?id"],
-    })
+    first = run(
+        store,
+        clock,
+        program,
+        {
+            "subdomain": ["a.example.com"],
+            "endpoint": ["https://a.example.com/login"],
+        },
+    )
+    second = run(
+        store,
+        clock,
+        program,
+        {
+            "subdomain": ["a.example.com", "new.example.com"],  # a is re-seen
+            "endpoint": ["https://a.example.com/login", "https://a.example.com/admin"],
+            "param": ["https://a.example.com/admin?id"],
+        },
+    )
     result = diff_run(store, program.id)
     assert (result.run.id, result.previous.id if result.previous else None) == (second.id, first.id)
     assert not result.is_baseline
@@ -90,11 +106,16 @@ def test_an_asset_is_new_only_once(store: Store, clock: FakeClock, program: Prog
 def test_types_are_grouped_in_pipeline_order_and_sorted(
     store: Store, clock: FakeClock, program: Program
 ) -> None:
-    run(store, clock, program, {
-        "param": ["https://a.example.com/?z", "https://a.example.com/?a"],
-        "url": ["https://a.example.com/old"],
-        "subdomain": ["b.example.com", "a.example.com"],
-    })
+    run(
+        store,
+        clock,
+        program,
+        {
+            "param": ["https://a.example.com/?z", "https://a.example.com/?a"],
+            "url": ["https://a.example.com/old"],
+            "subdomain": ["b.example.com", "a.example.com"],
+        },
+    )
     result = diff_run(store, program.id)
     assert list(result.new) == ["subdomain", "url", "param"]
     assert values(result.new)["subdomain"] == ["a.example.com", "b.example.com"]
@@ -203,3 +224,20 @@ def test_demo_seed_shows_exactly_the_second_scan_additions(store: Store, tmp_pat
     stored = " ".join(asset.value for asset in store.list_assets(program.id))
     for forbidden in ("admin.example.com", "corp.example.com", "example-partner.net"):
         assert forbidden not in stored
+
+
+def test_gone_is_reported_by_the_run_that_noticed_whatever_ran_in_between(
+    store: Store, clock: FakeClock, program: Program
+) -> None:
+    run(store, clock, program, {"host": ["https://old.example.com", "https://www.example.com"]})
+    # A run that did not look at old.example.com at all (a targeted run, a failed stage).
+    run(store, clock, program, {"host": ["https://www.example.com"]})
+    third = run(store, clock, program, {"host": ["https://www.example.com"]})
+    first_run = list_runs(store, program.id)[0]
+    assert store.mark_assets_gone(program.id, ["host"], first_run.finished_at or "") == 1
+
+    result = diff_run(store, program.id)
+    assert result.run.id == third.id
+    assert values(result.gone) == {"host": ["https://old.example.com"]}
+    # ... and the earlier run, which flagged nothing, still shows nothing gone.
+    assert diff_run(store, program.id, list_runs(store, program.id)[1].id).gone_count == 0
